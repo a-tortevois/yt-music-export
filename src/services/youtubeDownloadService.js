@@ -13,6 +13,7 @@ const cacheDir = path.join(__dirname, '../../.cache');
  * @property {string} title
  * @property {string} artist
  * @property {string} album
+ * @property {boolean} [isArtTrack]
  */
 
 /**
@@ -142,14 +143,15 @@ class YoutubeDownloadService {
    */
   extractStructuredMetadata(ytInfoJson) {
     if (!ytInfoJson || typeof ytInfoJson !== 'object') {
-      return { artist: '', title: '', album: '' };
+      return { artist: '', title: '', album: '', isArtTrack: false };
     }
 
     let title = String(ytInfoJson.track || '').trim();
     let artist = String(ytInfoJson.artist || (Array.isArray(ytInfoJson.artists) ? ytInfoJson.artists[0] : '') || '').trim();
     let album = String(ytInfoJson.album || '').trim();
+    const isArtTrack = typeof ytInfoJson.description === 'string' && ytInfoJson.description.includes('Provided to YouTube by');
 
-    if ((!title || !artist || !album) && typeof ytInfoJson.description === 'string' && ytInfoJson.description.includes('Provided to YouTube by')) {
+    if ((!title || !artist || !album) && isArtTrack) {
       const lines = ytInfoJson.description
         .split(/\r?\n/)
         .map((line) => line.trim())
@@ -169,7 +171,7 @@ class YoutubeDownloadService {
       }
     }
 
-    return { artist, title, album };
+    return { artist, title, album, isArtTrack };
   }
 
   /**
@@ -228,7 +230,17 @@ class YoutubeDownloadService {
    */
   async runYtDlp(args) {
     const progressPrefix = '__YTDLP_PROGRESS__:';
-    const ytDlpArgs = ['--newline', '--progress', '--progress-template', `download:${progressPrefix}%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.ext)s`, ...args];
+    const ytDlpArgs = [
+      '--newline',
+      '--progress',
+      '--progress-template',
+      `download:${progressPrefix}%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.ext)s`,
+      '--js-runtimes',
+      'deno',
+      '--js-runtimes',
+      `node:${process.execPath}`,
+      ...args,
+    ];
 
     let progressBar = createProgressBar('Downloading');
     let lastExt = '';
@@ -324,14 +336,14 @@ class YoutubeDownloadService {
     const entries = await readdir(cacheDir);
     const infoEntry = entries.find((entry) => entry.startsWith(prefix) && entry.endsWith('.info.json'));
     if (!infoEntry) {
-      return { artist: '', title: '', album: '' };
+      return { artist: '', title: '', album: '', isArtTrack: false };
     }
     const infoPath = path.join(cacheDir, infoEntry);
     try {
       const rawJson = JSON.parse((await readFile(infoPath)).toString());
       return this.extractStructuredMetadata(rawJson);
     } catch {
-      return { artist: '', title: '', album: '' };
+      return { artist: '', title: '', album: '', isArtTrack: false };
     } finally {
       await safeRemove(infoPath);
     }

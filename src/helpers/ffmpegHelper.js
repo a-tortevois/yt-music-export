@@ -7,9 +7,11 @@ const MP4_COMPATIBLE_AUDIO_CODECS = new Set(['aac', 'alac']);
  * @typedef {object} ffmpegMetadata
  * @property {string} [title]
  * @property {string} [artist]
+ * @property {string} [album_artist]
  * @property {string} [album]
  * @property {number | string} [date]
  * @property {number | string} [track]
+ * @property {number | string} [disc]
  * @property {string} [genre]
  */
 

@@ -3,20 +3,22 @@ const path = require('node:path');
 
 const prompts = require('prompts');
 
-const { extractAudioFromVideo, writeTagsToAudioFile, writeTagsToVideoFile } = require('./helpers/ffmpegHelper');
+const { extractAudioFromVideo, getMediaDuration, writeTagsToAudioFile, writeTagsToVideoFile } = require('./helpers/ffmpegHelper');
 const { safeRemove, sanitizeFileName } = require('./helpers/fsHelper');
+const { itunesService } = require('./services/itunesService');
 const { spotifyService } = require('./services/spotifyService');
 const { ytdlService } = require('./services/youtubeDownloadService');
 
 const cacheDir = path.join(__dirname, '../.cache');
 const coverFile = path.join(cacheDir, 'cover.jpg');
 const defaultOutputFolder = process.env.OUTPUT_DIR || 'D:\\Downloads';
+const SUPPORTED_PROVIDERS = new Set(['itunes', 'spotify']);
 
 /**
- * Parse CLI arguments (`--videoId`, `--url`, `--artist`, `--title`, `--album`, `--output`, `--video`, `--video-only`).
+ * Parse CLI arguments (`--videoId`, `--url`, `--artist`, `--title`, `--album`, `--output`, `--provider`, `--itunes-url`, `--video`, `--video-only`).
  * Supports positional first arg as videoId/url for convenience.
  * @param {string[]} argv
- * @returns {{ videoId: string, artist: string, title: string, album: string, output: string, video: boolean | undefined, videoOnly: boolean | undefined }}
+ * @returns {{ videoId: string, artist: string, title: string, album: string, output: string, provider: string, itunesUrl: string, video: boolean | undefined, videoOnly: boolean | undefined }}
  */
 const parseCliArgs = (argv) => {
   const result = {
@@ -25,6 +27,8 @@ const parseCliArgs = (argv) => {
     title: '',
     album: '',
     output: '',
+    provider: '',
+    itunesUrl: '',
     video: undefined,
     videoOnly: undefined,
   };
@@ -57,6 +61,8 @@ const parseCliArgs = (argv) => {
     }
     if (key === 'url' || key === 'videoId') {
       result.videoId = value || '';
+    } else if (key === 'itunes-url' || key === 'itunesUrl') {
+      result.itunesUrl = value || '';
     } else if (key in result) {
       result[key] = value || '';
     }
@@ -68,7 +74,7 @@ const parseCliArgs = (argv) => {
 /**
  * Resolve track inputs from CLI args, src/info.json, and interactive prompts as fallback.
  * Priority: CLI > info.json > env/default > interactive prompt.
- * @returns {Promise<{ videoId: string, artist: string, title: string, album: string, outputFolder: string, video: boolean, videoOnly: boolean }>}
+ * @returns {Promise<{ videoId: string, artist: string, title: string, album: string, outputFolder: string, provider: 'itunes' | 'spotify', itunesUrl: string, video: boolean, videoOnly: boolean }>}
  */
 const resolveTrackInput = async () => {
   const cliArgs = parseCliArgs(process.argv.slice(2));
@@ -85,6 +91,13 @@ const resolveTrackInput = async () => {
   const title = cliArgs.title || infoJson.title || '';
   const album = cliArgs.album || infoJson.album || '';
   const outputFolder = cliArgs.output || infoJson.output || defaultOutputFolder;
+  const provider = String(cliArgs.provider || infoJson.provider || process.env.METADATA_PROVIDER || 'itunes')
+    .trim()
+    .toLowerCase();
+  if (!SUPPORTED_PROVIDERS.has(provider)) {
+    throw new Error(`Unsupported metadata provider "${provider}". Expected "itunes" or "spotify".`);
+  }
+  const itunesUrl = String(cliArgs.itunesUrl || infoJson.itunesUrl || '').trim();
   const videoOnly = cliArgs.videoOnly ?? Boolean(infoJson.videoOnly);
   const video = videoOnly || (cliArgs.video ?? Boolean(infoJson.video));
 
@@ -111,6 +124,8 @@ const resolveTrackInput = async () => {
     title: title.trim(),
     album: album.trim(),
     outputFolder,
+    provider,
+    itunesUrl,
     video,
     videoOnly,
   };
@@ -159,7 +174,9 @@ const main = async () => {
   console.time('exec_time');
 
   const userInput = await resolveTrackInput();
-  const { videoId, outputFolder, video, videoOnly } = userInput;
+  const { videoId, outputFolder, provider, itunesUrl, video, videoOnly } = userInput;
+  const metadataService = provider === 'spotify' ? spotifyService : itunesService;
+  const providerLabel = provider === 'spotify' ? 'Spotify' : 'iTunes';
   console.log(JSON.stringify(userInput, null, 2));
 
   let rawVideoFile = null;
@@ -169,14 +186,14 @@ const main = async () => {
   let downloadedCover = null;
 
   try {
-    await spotifyService.init();
+    await metadataService.init();
 
     console.log('-- Fetch YouTube oEmbed metadata');
     const oembedMetadata = await ytdlService.getOembedMetadata(videoId);
     const tempArtist = userInput.artist || oembedMetadata.artist || 'yt';
     const tempTitle = userInput.title || oembedMetadata.title || 'media';
 
-    let ytDlpMetadata = { artist: '', title: '', album: '' };
+    let ytDlpMetadata = { artist: '', title: '', album: '', isArtTrack: false };
 
     if (video) {
       const videoResult = await ytdlService.downloadVideoFromVideoId(videoId, tempArtist, tempTitle);
@@ -194,54 +211,111 @@ const main = async () => {
       ytDlpMetadata = audioResult.ytDlpMetadata;
     }
 
+    if (!ytDlpMetadata.isArtTrack) {
+      console.warn('[WARN] Source does not appear to be a YouTube Music Art Track ("Provided to YouTube by ..."). Music videos or reuploads may fail iTunes Match fingerprinting.');
+    }
+
+    const mediaForDuration = rawAudioFile || rawVideoFile;
+    const audioDurationSec = mediaForDuration ? await getMediaDuration(mediaForDuration) : null;
+
     const merged = ytdlService.mergeMetadata({ artist: userInput.artist, title: userInput.title, album: userInput.album }, oembedMetadata, ytDlpMetadata);
 
-    let searchQuery = await promptTrackMetadata({
+    let searchResults = [];
+    let searchQuery = {
       artist: merged.artist,
       title: merged.title,
       album: merged.album,
-    });
+    };
 
-    if (!searchQuery.artist || !searchQuery.title) {
-      throw new Error('Both artist and track title are required to search Spotify.');
-    }
+    if (provider === 'itunes' && itunesUrl) {
+      console.log('-- Lookup tags from iTunes URL/ID');
+      searchResults = await itunesService.lookupByUrlOrId(itunesUrl);
+    } else {
+      searchQuery = await promptTrackMetadata(searchQuery);
 
-    console.log('-- Get tags from Spotify');
-    let spotifyResults = await spotifyService.searchForItem({
-      artist: searchQuery.artist,
-      album: searchQuery.album,
-      track: searchQuery.title,
-    });
-
-    while (spotifyResults.length === 0) {
-      console.warn('[WARN] No tracks found on Spotify for current metadata. Please refine your search query.');
-      searchQuery = await promptTrackMetadata(searchQuery, true);
-      if (!searchQuery.artist && !searchQuery.title && !searchQuery.album) {
-        throw new Error('No search criteria provided for Spotify.');
+      if (!searchQuery.artist || !searchQuery.title) {
+        throw new Error(`Both artist and track title are required to search ${providerLabel}.`);
       }
-      spotifyResults = await spotifyService.searchForItem({
+
+      console.log(`-- Get tags from ${providerLabel}`);
+      searchResults = await metadataService.searchForItem({
         artist: searchQuery.artist,
         album: searchQuery.album,
         track: searchQuery.title,
       });
     }
 
-    const spotifyTags = await spotifyService.selectTagsFromResults(spotifyResults);
-    console.log('Selected:', spotifyTags);
+    while (searchResults.length === 0) {
+      console.warn(`[WARN] No tracks found on ${providerLabel} for current metadata. Please refine your search query.`);
+      if (provider === 'itunes') {
+        let cancelled = false;
+        const { retryMode } = await prompts(
+          [
+            {
+              type: 'select',
+              name: 'retryMode',
+              message: 'How would you like to retry iTunes search?',
+              choices: [
+                { title: 'Refine artist / title / album query', value: 'query' },
+                { title: 'Enter an Apple Music / iTunes URL or ID', value: 'url' },
+              ],
+            },
+          ],
+          {
+            onCancel: () => {
+              cancelled = true;
+            },
+          },
+        );
+        if (cancelled || !retryMode) {
+          throw new Error('iTunes search retry was cancelled by user.');
+        }
+        if (retryMode === 'url') {
+          const manualUrl = await itunesService.promptForUrlOrId();
+          if (manualUrl) {
+            try {
+              searchResults = await itunesService.lookupByUrlOrId(manualUrl);
+            } catch (err) {
+              console.warn(`[WARN] ${err.message || err}`);
+            }
+          }
+          continue;
+        }
+      }
+
+      searchQuery = await promptTrackMetadata(searchQuery, true);
+      if (!searchQuery.artist && !searchQuery.title && !searchQuery.album) {
+        throw new Error(`No search criteria provided for ${providerLabel}.`);
+      }
+      searchResults = await metadataService.searchForItem({
+        artist: searchQuery.artist,
+        album: searchQuery.album,
+        track: searchQuery.title,
+      });
+    }
+
+    const selectedTags = await metadataService.selectTagsFromResults(searchResults, { audioDurationSec });
+    console.log('Selected:', selectedTags);
 
     console.log('-- Download cover image');
-    downloadedCover = await spotifyService.downloadCoverFromUrl(coverFile, spotifyTags.coverUrl);
+    downloadedCover = await metadataService.downloadCoverFromUrl(coverFile, selectedTags.coverUrl);
+
+    const trackTag = selectedTags.trackCount ? `${selectedTags.trackNumber}/${selectedTags.trackCount}` : selectedTags.trackNumber;
+    const discTag = selectedTags.discCount ? `${selectedTags.discNumber || 1}/${selectedTags.discCount}` : selectedTags.discNumber;
 
     const metadata = {
-      title: spotifyTags.title,
-      artist: spotifyTags.artist,
-      album: spotifyTags.album,
-      date: spotifyTags.releaseYear,
-      track: spotifyTags.trackNumber,
+      title: selectedTags.title,
+      artist: selectedTags.artist,
+      album_artist: selectedTags.albumArtist || selectedTags.artist,
+      album: selectedTags.album,
+      date: selectedTags.releaseYear,
+      track: trackTag,
+      disc: discTag,
+      genre: selectedTags.genre,
     };
 
-    const trackPrefix = String(spotifyTags.trackNumber || 1).padStart(2, '0');
-    const safeOutputName = sanitizeFileName(`${trackPrefix} ${spotifyTags.artist} - ${spotifyTags.title}`) || 'export';
+    const trackPrefix = String(selectedTags.trackNumber || 1).padStart(2, '0');
+    const safeOutputName = sanitizeFileName(`${trackPrefix} ${selectedTags.artist} - ${selectedTags.title}`) || 'export';
 
     await mkdir(outputFolder, { recursive: true });
 

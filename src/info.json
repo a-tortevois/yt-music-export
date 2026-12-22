@@ -4,6 +4,8 @@
   "title": "",
   "album": "",
   "output": "",
+  "provider": "itunes",
+  "itunesUrl": "",
   "video": false,
   "videoOnly": false
 }

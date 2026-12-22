@@ -9,15 +9,21 @@ const { isFileExists, writeFile } = require('../helpers/fsHelper');
 const spotifyCacheFile = path.join(__dirname, '../../.cache/spotify.json');
 const spotifyResultsFile = path.join(__dirname, '../../.cache/spotifyResults.json');
 const spotifyApiBaseUrl = 'https://api.spotify.com/v1';
+const DURATION_WARN_THRESHOLD_SEC = 2.5;
 
 /**
  * @typedef {object} SpotifyTags
  * @property {string} title
  * @property {string} artist
+ * @property {string} albumArtist
  * @property {string} album
  * @property {number | undefined} releaseYear
  * @property {number} trackNumber
+ * @property {number | undefined} trackCount
+ * @property {number} discNumber
+ * @property {number | undefined} discCount
  * @property {string} duration
+ * @property {number} durationMs
  * @property {string | null} coverUrl
  * @property {string} genre
  */
@@ -119,13 +125,21 @@ class SpotifyService {
   cleanSpotifyItem(item) {
     const releaseDate = item.album?.release_date || '';
     const parsedYear = Number(releaseDate.split('-')[0]);
+    const durationMs = Number(item.duration_ms) || 0;
+    const artist = item.artists?.[0]?.name || item.album?.artists?.[0]?.name || '';
+    const albumArtist = item.album?.artists?.[0]?.name || artist;
     return {
       title: item.name || '',
-      artist: item.artists?.[0]?.name || item.album?.artists?.[0]?.name || '',
+      artist,
+      albumArtist,
       album: item.album?.name || '',
       releaseYear: Number.isFinite(parsedYear) && parsedYear > 0 ? parsedYear : undefined,
       trackNumber: Number(item.track_number) || 1,
-      duration: this.msToReadableString(item.duration_ms || 0),
+      trackCount: Number(item.album?.total_tracks) > 0 ? Number(item.album.total_tracks) : undefined,
+      discNumber: Number(item.disc_number) || 1,
+      discCount: undefined,
+      duration: this.msToReadableString(durationMs),
+      durationMs,
       coverUrl: item.album?.images?.[0]?.url || null,
       genre: '',
     };
@@ -201,18 +215,51 @@ class SpotifyService {
   }
 
   /**
+   * @private
+   * @param {number | null | undefined} audioDurationSec
+   * @param {number | undefined} trackDurationMs
+   * @returns {{ deltaSec: number | null, isMismatch: boolean, label: string }}
+   */
+  getDurationDelta(audioDurationSec, trackDurationMs) {
+    if (!Number.isFinite(audioDurationSec) || audioDurationSec <= 0 || !Number.isFinite(trackDurationMs) || trackDurationMs <= 0) {
+      return { deltaSec: null, isMismatch: false, label: '' };
+    }
+    const deltaSec = audioDurationSec - trackDurationMs / 1000;
+    const sign = deltaSec >= 0 ? '+' : '';
+    const isMismatch = Math.abs(deltaSec) > DURATION_WARN_THRESHOLD_SEC;
+    return {
+      deltaSec,
+      isMismatch,
+      label: `Δ ${sign}${deltaSec.toFixed(1)}s${isMismatch ? ' [!]' : ''}`,
+    };
+  }
+
+  /**
    * @param {SpotifyTags[]} results
+   * @param {{ audioDurationSec?: number | null }} [options]
    * @returns {Promise<SpotifyTags>}
    */
-  async selectTagsFromResults(results) {
+  async selectTagsFromResults(results, options = {}) {
     if (!results || results.length === 0) {
       throw new Error('No tracks found on Spotify for the given query.');
     }
 
-    const choices = results.map((result, index) => ({
-      title: `#${String(index + 1).padStart(2, '0')}: ${result.title} - ${result.artist} - ${result.album} - ${result.releaseYear ?? 'N/A'} - #${result.trackNumber} - ${result.duration}`,
-      value: index,
-    }));
+    const { audioDurationSec = null } = options;
+    const rankedResults = [...results]
+      .map((result, originalIndex) => {
+        const delta = this.getDurationDelta(audioDurationSec, result.durationMs);
+        const bucket = delta.deltaSec === null ? 1 : delta.isMismatch ? 2 : 0;
+        return { result, originalIndex, delta, bucket };
+      })
+      .sort((a, b) => a.bucket - b.bucket || a.originalIndex - b.originalIndex);
+
+    const choices = rankedResults.map(({ result, delta }, index) => {
+      const deltaInfo = delta.label ? ` (${delta.label})` : '';
+      return {
+        title: `#${String(index + 1).padStart(2, '0')}: ${result.title} - ${result.artist} - ${result.album} - ${result.releaseYear ?? 'N/A'} - #${result.trackNumber} - ${result.duration}${deltaInfo}`,
+        value: index,
+      };
+    });
 
     let cancelled = false;
     const { selectedTags } = await prompts(
@@ -235,7 +282,12 @@ class SpotifyService {
       throw new Error('Spotify tag selection was cancelled by user.');
     }
 
-    return results[selectedTags];
+    const picked = rankedResults[selectedTags];
+    if (picked.delta.deltaSec !== null && picked.delta.isMismatch) {
+      console.warn(`[WARN] Duration mismatch (${picked.delta.label}): local audio is ${audioDurationSec.toFixed(1)}s vs Spotify ${(picked.result.durationMs / 1000).toFixed(1)}s.`);
+    }
+
+    return picked.result;
   }
 
   /**
