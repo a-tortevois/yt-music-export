@@ -67,6 +67,14 @@ class SpotifyService {
   }
 
   /**
+   * Check whether Spotify API clientId/clientSecret are configured.
+   * @returns {boolean}
+   */
+  hasCredentials() {
+    return Boolean(clientId && clientSecret);
+  }
+
+  /**
    * @private
    * @returns {Promise<string>}
    */
@@ -401,9 +409,10 @@ class SpotifyService {
    * @private
    * @param {string} playlistId
    * @param {string} canonicalUrl
-   * @returns {Promise<{ id: string, name: string, owner: string, canonicalUrl: string, tracks: Array<SpotifyTags & { id: string, isrc: string, allArtists: string[], spotifyUrl: string }> }>}
+   * @param {string} [fallbackReason]
+   * @returns {Promise<{ id: string, name: string, owner: string, canonicalUrl: string, source: 'embed', fallbackReason: string, skippedCount: number, tracks: Array<SpotifyTags & { id: string, isrc: string, allArtists: string[], spotifyUrl: string }> }>}
    */
-  async fetchPlaylistEmbedFallback(playlistId, canonicalUrl) {
+  async fetchPlaylistEmbedFallback(playlistId, canonicalUrl, fallbackReason = '') {
     const embedUrl = `https://open.spotify.com/embed/playlist/${playlistId}`;
     const response = await fetch(embedUrl, {
       method: 'GET',
@@ -471,6 +480,9 @@ class SpotifyService {
       name: String(entity.name || entity.title || 'Spotify Playlist').trim(),
       owner: String(entity.subtitle || '').trim(),
       canonicalUrl,
+      source: 'embed',
+      fallbackReason,
+      skippedCount: Math.max(0, trackList.length - tracks.length),
       tracks,
     };
   }
@@ -478,14 +490,15 @@ class SpotifyService {
   /**
    * Fetch all tracks from a Spotify playlist URL, URI, or ID.
    * @param {string} urlOrId
-   * @returns {Promise<{ id: string, name: string, owner: string, canonicalUrl: string, tracks: Array<SpotifyTags & { id: string, isrc: string, allArtists: string[], spotifyUrl: string }> }>}
+   * @returns {Promise<{ id: string, name: string, owner: string, canonicalUrl: string, source: 'api' | 'embed', fallbackReason: string, skippedCount: number, tracks: Array<SpotifyTags & { id: string, isrc: string, allArtists: string[], spotifyUrl: string }> }>}
    */
   async getPlaylistByUrlOrId(urlOrId) {
     const { playlistId, canonicalUrl } = this.parseSpotifyPlaylistUrl(urlOrId);
 
     if (!clientId || !clientSecret) {
+      const reason = 'missing clientId/clientSecret in src/services/spotify.secret.js';
       console.warn('[WARN] Spotify clientId/clientSecret not configured in src/services/spotify.secret.js. Falling back to Spotify embed playlist data (max ~100 tracks, no ISRC).');
-      return this.fetchPlaylistEmbedFallback(playlistId, canonicalUrl);
+      return this.fetchPlaylistEmbedFallback(playlistId, canonicalUrl, reason);
     }
 
     const market = (process.env.ITUNES_COUNTRY || 'FR').trim().toUpperCase();
@@ -504,8 +517,9 @@ class SpotifyService {
 
     if (!initialResponse.ok) {
       if (initialResponse.status === 404 || initialResponse.status === 403) {
+        const reason = `Spotify API returned ${initialResponse.status}`;
         console.warn(`[WARN] Spotify API returned ${initialResponse.status} for playlist ${playlistId} (common for editorial/algorithmic playlists). Falling back to Spotify embed data.`);
-        return this.fetchPlaylistEmbedFallback(playlistId, canonicalUrl);
+        return this.fetchPlaylistEmbedFallback(playlistId, canonicalUrl, reason);
       }
       const errorBody = await initialResponse.text();
       throw new Error(`Unable to fetch Spotify playlist ${playlistId} (${initialResponse.status} ${initialResponse.statusText}): ${errorBody}`);
@@ -513,6 +527,7 @@ class SpotifyService {
 
     const playlistData = await initialResponse.json();
     const tracks = [];
+    let skippedCount = 0;
     let page = playlistData.tracks;
 
     while (page) {
@@ -520,6 +535,7 @@ class SpotifyService {
       for (const entry of items) {
         const track = entry?.track;
         if (!track || track.is_local || track.type !== 'track' || !track.name) {
+          skippedCount += 1;
           continue;
         }
         tracks.push(this.formatTrackResponse(track));
@@ -542,6 +558,9 @@ class SpotifyService {
       name: String(playlistData.name || 'Spotify Playlist').trim(),
       owner: String(playlistData.owner?.display_name || playlistData.owner?.id || '').trim(),
       canonicalUrl,
+      source: 'api',
+      fallbackReason: '',
+      skippedCount,
       tracks,
     };
   }
@@ -632,15 +651,15 @@ class SpotifyService {
 
   /**
    * @param {SpotifyTags[]} results
-   * @param {{ audioDurationSec?: number | null, auto?: boolean }} [options]
-   * @returns {Promise<SpotifyTags>}
+   * @param {{ audioDurationSec?: number | null, auto?: boolean, allowActions?: boolean }} [options]
+   * @returns {Promise<SpotifyTags | { action: 'retry' | 'local_fallback' | 'pass' }>}
    */
   async selectTagsFromResults(results, options = {}) {
     if (!results || results.length === 0) {
       throw new Error('No tracks found on Spotify for the given query.');
     }
 
-    const { audioDurationSec = null, auto = false } = options;
+    const { audioDurationSec = null, auto = false, allowActions = false } = options;
     const rankedResults = [...results]
       .map((result, originalIndex) => {
         const delta = this.getDurationDelta(audioDurationSec, result.durationMs);
@@ -665,6 +684,14 @@ class SpotifyService {
       };
     });
 
+    if (allowActions) {
+      choices.push(
+        { title: '[Retry] Refine artist / title / album search query...', value: '__retry__' },
+        { title: '[Fallback] Use local YouTube/Spotify metadata without Spotify search tags', value: '__local_fallback__' },
+        { title: '[Pass] Skip / pass this track', value: '__pass__' },
+      );
+    }
+
     let cancelled = false;
     const { selectedTags } = await prompts(
       [
@@ -684,6 +711,16 @@ class SpotifyService {
 
     if (cancelled || selectedTags === undefined) {
       throw new Error('Spotify tag selection was cancelled by user.');
+    }
+
+    if (selectedTags === '__retry__') {
+      return { action: 'retry' };
+    }
+    if (selectedTags === '__local_fallback__') {
+      return { action: 'local_fallback' };
+    }
+    if (selectedTags === '__pass__') {
+      return { action: 'pass' };
     }
 
     const picked = rankedResults[selectedTags];

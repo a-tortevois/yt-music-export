@@ -61,6 +61,7 @@ Optional flags:
 - `--spotify-track-id` / `--spotifyTrackId` (resolve track metadata & ISRC from Spotify track ID, URL, or URI, then search and pick a matching YouTube source; legacy `--spotify-url` / `--spotifyUrl` also supported)
 - `--spotify-playlist-id` / `--spotifyPlaylistId` (batch-export all tracks from a Spotify playlist ID, URL, or URI into a playlist subfolder)
 - `--provider "itunes"` (`itunes` by default, or `spotify`)
+- `--spotify-fallback` (in `--auto` mode with `--provider itunes`, automatically fall back to Spotify metadata when iTunes returns no match; use `--no-spotify-fallback` to override `info.json`)
 - `--itunes-url "https://music.apple.com/fr/album/.../12345?i=67890"` (lookup tags directly from an Apple Music / iTunes song or album URL or numeric ID)
 - `--artist "Artist"`, `--title "Title"`, `--album "Album"`
 - `--output "D:\\Music"` (defaults to `info.json.output`, `OUTPUT_DIR` env var, or `D:\Downloads`)
@@ -93,6 +94,7 @@ Fill `./src/info.json`:
   "album": "",
   "output": "",
   "provider": "itunes",
+  "spotifyFallback": false,
   "itunesUrl": "",
   "video": false,
   "videoOnly": false,

@@ -36,6 +36,7 @@ const itunesApiBaseUrl = 'https://itunes.apple.com';
  * @typedef {object} TagSelectionOptions
  * @property {number | null} [audioDurationSec]
  * @property {boolean} [auto]
+ * @property {boolean} [allowActions]
  */
 
 /**
@@ -324,17 +325,17 @@ class ItunesService {
 
   /**
    * Prompt user to select a track from iTunes search results, showing Δ duration when local audio duration is known.
-   * Includes an option to paste an Apple Music / iTunes URL or ID if none of the proposals match.
+   * Includes options to enter an Apple Music / iTunes URL or ID, refine query, fall back to Spotify or local metadata, or pass the track.
    * @param {ItunesTags[]} results
    * @param {TagSelectionOptions} [options]
-   * @returns {Promise<ItunesTags>}
+   * @returns {Promise<ItunesTags | { action: 'retry' | 'spotify_fallback' | 'local_fallback' | 'pass' }>}
    */
   async selectTagsFromResults(results, options = {}) {
     if (!results || results.length === 0) {
       throw new Error('No tracks found on iTunes for the given query.');
     }
 
-    const { audioDurationSec = null, auto = false } = options;
+    const { audioDurationSec = null, auto = false, allowActions = false } = options;
     let currentResults = results;
 
     while (true) {
@@ -368,6 +369,15 @@ class ItunesService {
         value: 'manual_url',
       });
 
+      if (allowActions) {
+        choices.push(
+          { title: '[Retry] Refine artist / title / album search query...', value: '__retry__' },
+          { title: '[Fallback] Switch to Spotify metadata...', value: '__spotify_fallback__' },
+          { title: '[Fallback] Use local YouTube/Spotify metadata without iTunes tags', value: '__local_fallback__' },
+          { title: '[Pass] Skip / pass this track', value: '__pass__' },
+        );
+      }
+
       let cancelled = false;
       const { selectedTags } = await prompts(
         [
@@ -387,6 +397,19 @@ class ItunesService {
 
       if (cancelled || selectedTags === undefined) {
         throw new Error('iTunes tag selection was cancelled by user.');
+      }
+
+      if (selectedTags === '__retry__') {
+        return { action: 'retry' };
+      }
+      if (selectedTags === '__spotify_fallback__') {
+        return { action: 'spotify_fallback' };
+      }
+      if (selectedTags === '__local_fallback__') {
+        return { action: 'local_fallback' };
+      }
+      if (selectedTags === '__pass__') {
+        return { action: 'pass' };
       }
 
       if (selectedTags === 'manual_url') {

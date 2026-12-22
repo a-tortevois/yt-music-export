@@ -7,6 +7,7 @@
   "album": "",
   "output": "",
   "provider": "itunes",
+  "spotifyFallback": false,
   "itunesUrl": "",
   "video": false,
   "videoOnly": false,

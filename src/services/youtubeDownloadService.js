@@ -207,11 +207,12 @@ class YoutubeDownloadService {
   }
 
   /**
-   * Prompt the user to pick a YouTube source candidate (with Art Track & duration delta indicators)
-   * or enter a YouTube URL / videoId manually. When `options.auto` is true, picks the top-ranked candidate.
+   * Prompt the user to pick a YouTube source candidate (with Art Track & duration delta indicators),
+   * refine the YouTube search query, enter a YouTube URL / videoId manually, or pass/skip the track.
+   * When `options.auto` is true, picks the top-ranked candidate.
    * @param {Array<{ id: string, url: string, title: string, channel: string, durationSec: number | null, isArtTrack: boolean, deltaLabel: string }>} candidates
-   * @param {{ auto?: boolean }} [options]
-   * @returns {Promise<string>} Selected YouTube URL
+   * @param {{ auto?: boolean, allowActions?: boolean }} [options]
+   * @returns {Promise<string | { action: 'retry' | 'pass' }>} Selected YouTube URL or action
    */
   async selectYoutubeCandidate(candidates, options = {}) {
     if (options.auto && candidates.length > 0) {
@@ -222,6 +223,8 @@ class YoutubeDownloadService {
       console.log(`Auto-selected YouTube source: ${badge}${top.title} - ${top.channel || 'Unknown'} - ${durationStr}${deltaInfo}`);
       return top.url;
     }
+
+    const { allowActions = false } = options;
     const choices = candidates.map((candidate, index) => {
       const badge = candidate.isArtTrack ? '[Art Track] ' : '';
       const durationStr = this.formatDurationSec(candidate.durationSec);
@@ -232,10 +235,24 @@ class YoutubeDownloadService {
       };
     });
 
+    if (allowActions) {
+      choices.push({
+        title: '[Retry] Refine YouTube search query (artist / title)...',
+        value: '__retry__',
+      });
+    }
+
     choices.push({
       title: '[Other] Enter a YouTube videoId or URL manually...',
       value: '__manual__',
     });
+
+    if (allowActions) {
+      choices.push({
+        title: '[Pass] Skip / pass this track',
+        value: '__pass__',
+      });
+    }
 
     let cancelled = false;
     const { selectedUrl } = await prompts(
@@ -243,7 +260,7 @@ class YoutubeDownloadService {
         {
           type: 'select',
           name: 'selectedUrl',
-          message: 'Select YouTube audio/video source:',
+          message: candidates.length > 0 ? 'Select YouTube audio/video source:' : 'No YouTube results found. Choose a fallback:',
           choices,
         },
       ],
@@ -256,6 +273,13 @@ class YoutubeDownloadService {
 
     if (cancelled || !selectedUrl) {
       throw new Error('YouTube source selection was cancelled by user.');
+    }
+
+    if (selectedUrl === '__retry__') {
+      return { action: 'retry' };
+    }
+    if (selectedUrl === '__pass__') {
+      return { action: 'pass' };
     }
 
     if (selectedUrl === '__manual__') {
