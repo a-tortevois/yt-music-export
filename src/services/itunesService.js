@@ -36,6 +36,7 @@ const DURATION_WARN_THRESHOLD_SEC = 2.5;
 /**
  * @typedef {object} TagSelectionOptions
  * @property {number | null} [audioDurationSec]
+ * @property {boolean} [auto]
  */
 
 /**
@@ -345,7 +346,7 @@ class ItunesService {
       throw new Error('No tracks found on iTunes for the given query.');
     }
 
-    const { audioDurationSec = null } = options;
+    const { audioDurationSec = null, auto = false } = options;
     let currentResults = results;
 
     while (true) {
@@ -357,6 +358,12 @@ class ItunesService {
           return { result, originalIndex, delta, bucket };
         })
         .sort((a, b) => a.bucket - b.bucket || a.originalIndex - b.originalIndex);
+
+      if (auto) {
+        const picked = rankedResults[0];
+        this.logDurationCheck(picked.result, audioDurationSec);
+        return picked.result;
+      }
 
       const choices = rankedResults.map(({ result, delta }, index) => {
         const trackInfo = result.trackCount ? `#${result.trackNumber}/${result.trackCount}` : `#${result.trackNumber}`;

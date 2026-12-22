@@ -1,5 +1,7 @@
 {
-  "videoId": "",
+  "youtubeVideoId": "",
+  "spotifyTrackId": "",
+  "spotifyPlaylistId": "",
   "artist": "",
   "title": "",
   "album": "",
@@ -7,5 +9,6 @@
   "provider": "itunes",
   "itunesUrl": "",
   "video": false,
-  "videoOnly": false
+  "videoOnly": false,
+  "auto": false
 }

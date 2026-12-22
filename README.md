@@ -28,20 +28,30 @@ module.exports = {
 
 ### Option 1: CLI arguments
 
-With URL only (artist & title are auto-detected via YouTube oEmbed + `yt-dlp` metadata):
+With YouTube URL only (artist & title are auto-detected via YouTube oEmbed + `yt-dlp` metadata):
 
 ```bash
 node ./src/index.js "https://www.youtube.com/watch?v=F_PdrnSzM5U"
 ```
 
+Or starting from a Spotify track ID or URL (reads Spotify metadata + ISRC, finds matching YouTube _Art Tracks_, downloads audio, and tags via iTunes/Spotify):
+
+```bash
+node ./src/index.js --spotify-track-id "2FO5Lkf564sF2vUzUqgmnU"
+# or --spotifyTrackId=... / --spotify-url=... or positional Spotify track ID / URL / spotify:track:... URI
+```
+
 Or with explicit metadata:
 
 ```bash
-node ./src/index.js --url "https://www.youtube.com/watch?v=F_PdrnSzM5U" --artist "Artist" --title "Title"
+node ./src/index.js --youtube-video-id "F_PdrnSzM5U" --artist "Artist" --title "Title"
+# or --youtubeVideoId=... / --url "https://www.youtube.com/watch?v=F_PdrnSzM5U"
 ```
 
 Optional flags:
 
+- `--youtube-video-id` / `--youtubeVideoId` (YouTube video ID or URL; legacy `--videoId` / `--url` also supported)
+- `--spotify-track-id` / `--spotifyTrackId` (resolve track metadata & ISRC from Spotify track ID, URL, or URI, then search and pick a matching YouTube source; legacy `--spotify-url` / `--spotifyUrl` also supported)
 - `--provider "itunes"` (`itunes` by default, or `spotify`)
 - `--itunes-url "https://music.apple.com/fr/album/.../12345?i=67890"` (lookup tags directly from an Apple Music / iTunes song or album URL or numeric ID)
 - `--album "Album"`
@@ -65,7 +75,8 @@ Fill `./src/info.json`:
 
 ```json
 {
-  "videoId": "",
+  "youtubeVideoId": "",
+  "spotifyTrackId": "",
   "artist": "",
   "title": "",
   "album": "",
@@ -83,4 +94,4 @@ Then run:
 npm start
 ```
 
-Missing fields (`videoId`, `artist`, `title`) will be prompted interactively.
+Missing fields (`youtubeVideoId` / `spotifyTrackId`, `artist`, `title`) will be prompted interactively.

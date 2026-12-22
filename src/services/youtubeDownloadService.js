@@ -1,6 +1,8 @@
 const { mkdir, readFile, readdir } = require('node:fs/promises');
 const path = require('node:path');
 
+const prompts = require('prompts');
+
 const { extractAudioFromVideo } = require('../helpers/ffmpegHelper');
 const { isFileExists, safeRemove, sanitizeFileName } = require('../helpers/fsHelper');
 const { execCommand } = require('../helpers/processHelper');
@@ -37,6 +39,226 @@ class YoutubeDownloadService {
       this.instance = new YoutubeDownloadService();
     }
     return this.instance;
+  }
+
+  /**
+   * Format seconds as `m:ss`.
+   * @private
+   * @param {number | null | undefined} seconds
+   * @returns {string}
+   */
+  formatDurationSec(seconds) {
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      return '?:??';
+    }
+    const rounded = Math.round(seconds);
+    const minutes = Math.floor(rounded / 60);
+    const secs = rounded % 60;
+    return `${minutes}:${String(secs).padStart(2, '0')}`;
+  }
+
+  /**
+   * Run a `yt-dlp --flat-playlist --dump-json` search query and parse candidate entries.
+   * @private
+   * @param {string} searchSpec
+   * @returns {Promise<Array<{ id: string, url: string, title: string, channel: string, durationSec: number | null, description: string, isArtTrack: boolean, viewCount: number }>>}
+   */
+  async runYoutubeSearch(searchSpec) {
+    const args = ['--flat-playlist', '--dump-json', '--no-warnings', '--js-runtimes', 'deno', '--js-runtimes', `node:${process.execPath}`, searchSpec];
+    const stdout = await execCommand('yt-dlp', args);
+    const entries = [];
+
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line.startsWith('{')) {
+        continue;
+      }
+      try {
+        const entry = JSON.parse(line);
+        const id = String(entry.id || '').trim();
+        if (!id) {
+          continue;
+        }
+        const channel = String(entry.channel || entry.uploader || '').trim();
+        const description = String(entry.description || '');
+        const isArtTrack = description.includes('Provided to YouTube by') || /\s-\sTopic$/i.test(channel);
+        const durationSec = Number.isFinite(Number(entry.duration)) && Number(entry.duration) > 0 ? Number(entry.duration) : null;
+        entries.push({
+          id,
+          url: String(entry.webpage_url || entry.url || `https://www.youtube.com/watch?v=${id}`),
+          title: String(entry.title || '').trim(),
+          channel,
+          durationSec,
+          description,
+          isArtTrack,
+          viewCount: Number(entry.view_count) || 0,
+        });
+      } catch {
+        // Ignore malformed JSON lines from yt-dlp
+      }
+    }
+
+    return entries;
+  }
+
+  /**
+   * Search YouTube for tracks matching Spotify metadata (ISRC first, then artist + title),
+   * ranking YouTube Music Art Tracks and duration matches at the top.
+   * @param {{ artist?: string, title?: string, allArtists?: string[], isrc?: string, durationMs?: number }} query
+   * @returns {Promise<Array<{ id: string, url: string, title: string, channel: string, durationSec: number | null, isArtTrack: boolean, deltaSec: number | null, isDurationMismatch: boolean, deltaLabel: string }>>}
+   */
+  async searchYoutubeCandidates({ artist = '', title = '', allArtists = [], isrc = '', durationMs = 0 }) {
+    const targetDurationSec = Number(durationMs) > 0 ? Number(durationMs) / 1000 : null;
+    const cleanArtist = String(artist || '').trim();
+    const cleanTitle = String(title || '').trim();
+    const cleanIsrc = String(isrc || '').trim();
+    const artistString = Array.isArray(allArtists) && allArtists.length > 0 ? allArtists.join(' ') : cleanArtist;
+    const textQuery = [artistString, cleanTitle].filter(Boolean).join(' ').trim();
+
+    if (!cleanIsrc && !textQuery) {
+      throw new Error('Cannot search YouTube: both ISRC and artist/title metadata are empty.');
+    }
+
+    const searchTasks = [];
+    if (cleanIsrc) {
+      console.log(`-- Searching YouTube by ISRC (${cleanIsrc})`);
+      searchTasks.push(this.runYoutubeSearch(`ytsearch3:${cleanIsrc}`).catch(() => []));
+    }
+    if (textQuery) {
+      console.log(`-- Searching YouTube by metadata (${textQuery})`);
+      searchTasks.push(this.runYoutubeSearch(`ytsearch6:${textQuery}`).catch(() => []));
+    }
+
+    const batches = await Promise.all(searchTasks);
+    const deduped = new Map();
+    for (const batch of batches) {
+      for (const item of batch) {
+        if (!deduped.has(item.id)) {
+          deduped.set(item.id, item);
+        }
+      }
+    }
+
+    const DURATION_TOLERANCE_SEC = 2.5;
+    const candidates = [...deduped.values()].map((item, originalIndex) => {
+      const deltaSec = targetDurationSec !== null && item.durationSec !== null ? item.durationSec - targetDurationSec : null;
+      const isDurationMismatch = deltaSec !== null && Math.abs(deltaSec) > DURATION_TOLERANCE_SEC;
+      let deltaLabel = '';
+      if (deltaSec !== null) {
+        const sign = deltaSec >= 0 ? '+' : '';
+        deltaLabel = `Δ ${sign}${deltaSec.toFixed(1)}s${isDurationMismatch ? ' [!]' : ''}`;
+      }
+
+      let bucket = 3;
+      if (item.isArtTrack && !isDurationMismatch) {
+        bucket = 0;
+      } else if (!isDurationMismatch && deltaSec !== null) {
+        bucket = 1;
+      } else if (item.isArtTrack) {
+        bucket = 2;
+      }
+
+      return {
+        ...item,
+        originalIndex,
+        deltaSec,
+        isDurationMismatch,
+        deltaLabel,
+        bucket,
+      };
+    });
+
+    candidates.sort((a, b) => {
+      if (a.bucket !== b.bucket) {
+        return a.bucket - b.bucket;
+      }
+      if (a.deltaSec !== null && b.deltaSec !== null) {
+        const absDiff = Math.abs(a.deltaSec) - Math.abs(b.deltaSec);
+        if (Math.abs(absDiff) > 0.5) {
+          return absDiff;
+        }
+      }
+      return a.originalIndex - b.originalIndex;
+    });
+
+    return candidates;
+  }
+
+  /**
+   * Prompt the user to pick a YouTube source candidate (with Art Track & duration delta indicators)
+   * or enter a YouTube URL / videoId manually. When `options.auto` is true, picks the top-ranked candidate.
+   * @param {Array<{ id: string, url: string, title: string, channel: string, durationSec: number | null, isArtTrack: boolean, deltaLabel: string }>} candidates
+   * @param {{ auto?: boolean }} [options]
+   * @returns {Promise<string>} Selected YouTube URL
+   */
+  async selectYoutubeCandidate(candidates, options = {}) {
+    if (options.auto && candidates.length > 0) {
+      const top = candidates[0];
+      const badge = top.isArtTrack ? '[Art Track] ' : '';
+      const durationStr = this.formatDurationSec(top.durationSec);
+      const deltaInfo = top.deltaLabel ? ` (${top.deltaLabel})` : '';
+      console.log(`Auto-selected YouTube source: ${badge}${top.title} - ${top.channel || 'Unknown'} - ${durationStr}${deltaInfo}`);
+      return top.url;
+    }
+    const choices = candidates.map((candidate, index) => {
+      const badge = candidate.isArtTrack ? '[Art Track] ' : '';
+      const durationStr = this.formatDurationSec(candidate.durationSec);
+      const deltaInfo = candidate.deltaLabel ? ` (${candidate.deltaLabel})` : '';
+      return {
+        title: `#${String(index + 1).padStart(2, '0')}: ${badge}${candidate.title} - ${candidate.channel || 'Unknown'} - ${durationStr}${deltaInfo}`,
+        value: candidate.url,
+      };
+    });
+
+    choices.push({
+      title: '[Other] Enter a YouTube videoId or URL manually...',
+      value: '__manual__',
+    });
+
+    let cancelled = false;
+    const { selectedUrl } = await prompts(
+      [
+        {
+          type: 'select',
+          name: 'selectedUrl',
+          message: 'Select YouTube audio/video source:',
+          choices,
+        },
+      ],
+      {
+        onCancel: () => {
+          cancelled = true;
+        },
+      },
+    );
+
+    if (cancelled || !selectedUrl) {
+      throw new Error('YouTube source selection was cancelled by user.');
+    }
+
+    if (selectedUrl === '__manual__') {
+      let manualCancelled = false;
+      const { manualInput } = await prompts(
+        [
+          {
+            type: 'text',
+            name: 'manualInput',
+            message: 'YouTube videoId or URL:',
+          },
+        ],
+        {
+          onCancel: () => {
+            manualCancelled = true;
+          },
+        },
+      );
+      if (manualCancelled || !String(manualInput || '').trim()) {
+        throw new Error('Manual YouTube URL input was cancelled by user.');
+      }
+      return this.normalizeVideoUrl(manualInput);
+    }
+
+    return selectedUrl;
   }
 
   /**

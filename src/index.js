@@ -15,14 +15,16 @@ const defaultOutputFolder = process.env.OUTPUT_DIR || 'D:\\Downloads';
 const SUPPORTED_PROVIDERS = new Set(['itunes', 'spotify']);
 
 /**
- * Parse CLI arguments (`--videoId`, `--url`, `--artist`, `--title`, `--album`, `--output`, `--provider`, `--itunes-url`, `--video`, `--video-only`).
- * Supports positional first arg as videoId/url for convenience.
+ * Parse CLI arguments (`--youtube-video-id`, `--youtubeVideoId`, `--spotify-track-id`, `--spotifyTrackId`, `--artist`, `--title`, `--album`, `--output`, `--provider`, `--itunes-url`, `--video`, `--video-only`).
+ * Legacy aliases `--videoId`, `--url`, `--spotify-url`, `--spotifyUrl` are also supported.
+ * Supports positional first arg as YouTube videoId/url or Spotify track ID/URL/URI for convenience.
  * @param {string[]} argv
- * @returns {{ videoId: string, artist: string, title: string, album: string, output: string, provider: string, itunesUrl: string, video: boolean | undefined, videoOnly: boolean | undefined }}
+ * @returns {{ youtubeVideoId: string, spotifyTrackId: string, artist: string, title: string, album: string, output: string, provider: string, itunesUrl: string, video: boolean | undefined, videoOnly: boolean | undefined }}
  */
 const parseCliArgs = (argv) => {
   const result = {
-    videoId: '',
+    youtubeVideoId: '',
+    spotifyTrackId: '',
     artist: '',
     title: '',
     album: '',
@@ -35,8 +37,12 @@ const parseCliArgs = (argv) => {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (!arg.startsWith('--') && !result.videoId) {
-      result.videoId = arg;
+    if (!arg.startsWith('--') && !result.youtubeVideoId && !result.spotifyTrackId) {
+      if (spotifyService.isSpotifyTrackInput(arg)) {
+        result.spotifyTrackId = arg;
+      } else {
+        result.youtubeVideoId = arg;
+      }
       continue;
     }
     const [flag, inlineValue] = arg.split('=', 2);
@@ -59,8 +65,10 @@ const parseCliArgs = (argv) => {
     if (inlineValue === undefined && value !== undefined && !value.startsWith('--')) {
       i += 1;
     }
-    if (key === 'url' || key === 'videoId') {
-      result.videoId = value || '';
+    if (key === 'youtube-video-id' || key === 'youtubeVideoId' || key === 'url' || key === 'videoId') {
+      result.youtubeVideoId = value || '';
+    } else if (key === 'spotify-track-id' || key === 'spotifyTrackId' || key === 'spotify-url' || key === 'spotifyUrl') {
+      result.spotifyTrackId = value || '';
     } else if (key === 'itunes-url' || key === 'itunesUrl') {
       result.itunesUrl = value || '';
     } else if (key in result) {
@@ -74,7 +82,7 @@ const parseCliArgs = (argv) => {
 /**
  * Resolve track inputs from CLI args, src/info.json, and interactive prompts as fallback.
  * Priority: CLI > info.json > env/default > interactive prompt.
- * @returns {Promise<{ videoId: string, artist: string, title: string, album: string, outputFolder: string, provider: 'itunes' | 'spotify', itunesUrl: string, video: boolean, videoOnly: boolean }>}
+ * @returns {Promise<{ youtubeVideoId: string, spotifyTrackId: string, artist: string, title: string, album: string, outputFolder: string, provider: 'itunes' | 'spotify', itunesUrl: string, video: boolean, videoOnly: boolean }>}
  */
 const resolveTrackInput = async () => {
   const cliArgs = parseCliArgs(process.argv.slice(2));
@@ -86,7 +94,8 @@ const resolveTrackInput = async () => {
     infoJson = {};
   }
 
-  let videoId = cliArgs.videoId || infoJson.videoId || '';
+  let youtubeVideoId = cliArgs.youtubeVideoId || infoJson.youtubeVideoId || infoJson.videoId || '';
+  let spotifyTrackId = String(cliArgs.spotifyTrackId || infoJson.spotifyTrackId || infoJson.spotifyUrl || '').trim();
   const artist = cliArgs.artist || infoJson.artist || '';
   const title = cliArgs.title || infoJson.title || '';
   const album = cliArgs.album || infoJson.album || '';
@@ -101,9 +110,14 @@ const resolveTrackInput = async () => {
   const videoOnly = cliArgs.videoOnly ?? Boolean(infoJson.videoOnly);
   const video = videoOnly || (cliArgs.video ?? Boolean(infoJson.video));
 
-  if (!videoId) {
+  if (youtubeVideoId && !spotifyTrackId && spotifyService.isSpotifyTrackInput(youtubeVideoId)) {
+    spotifyTrackId = youtubeVideoId.trim();
+    youtubeVideoId = '';
+  }
+
+  if (!youtubeVideoId && !spotifyTrackId) {
     let cancelled = false;
-    const answers = await prompts([{ type: 'text', name: 'videoId', message: 'YouTube videoId or URL:' }], {
+    const answers = await prompts([{ type: 'text', name: 'sourceInput', message: 'YouTube videoId/URL or Spotify track ID/URL:' }], {
       onCancel: () => {
         cancelled = true;
       },
@@ -111,15 +125,21 @@ const resolveTrackInput = async () => {
     if (cancelled) {
       throw new Error('Input cancelled by user.');
     }
-    videoId = answers.videoId || '';
+    const rawSource = String(answers.sourceInput || '').trim();
+    if (spotifyService.isSpotifyTrackInput(rawSource)) {
+      spotifyTrackId = rawSource;
+    } else {
+      youtubeVideoId = rawSource;
+    }
   }
 
-  if (!videoId.trim()) {
-    throw new Error('No videoId or URL provided!');
+  if (!youtubeVideoId.trim() && !spotifyTrackId.trim()) {
+    throw new Error('No YouTube videoId/URL or Spotify track ID/URL provided!');
   }
 
   return {
-    videoId: videoId.trim(),
+    youtubeVideoId: youtubeVideoId.trim(),
+    spotifyTrackId: spotifyTrackId.trim(),
     artist: artist.trim(),
     title: title.trim(),
     album: album.trim(),
@@ -174,7 +194,7 @@ const main = async () => {
   console.time('exec_time');
 
   const userInput = await resolveTrackInput();
-  const { videoId, outputFolder, provider, itunesUrl, video, videoOnly } = userInput;
+  const { spotifyTrackId, outputFolder, provider, itunesUrl, video, videoOnly } = userInput;
   const metadataService = provider === 'spotify' ? spotifyService : itunesService;
   const providerLabel = provider === 'spotify' ? 'Spotify' : 'iTunes';
   console.log(JSON.stringify(userInput, null, 2));
@@ -188,15 +208,44 @@ const main = async () => {
   try {
     await metadataService.init();
 
+    let resolvedYoutubeVideoId = userInput.youtubeVideoId;
+    let spotifyTrackMeta = null;
+
+    if (spotifyTrackId) {
+      console.log('-- Fetch Spotify track metadata');
+      spotifyTrackMeta = await spotifyService.getTrackByUrlOrId(spotifyTrackId);
+      console.log('Spotify track:', {
+        title: spotifyTrackMeta.title,
+        artists: spotifyTrackMeta.allArtists?.length ? spotifyTrackMeta.allArtists : [spotifyTrackMeta.artist],
+        album: spotifyTrackMeta.album,
+        duration: spotifyTrackMeta.duration,
+        isrc: spotifyTrackMeta.isrc || '(none)',
+      });
+
+      if (!resolvedYoutubeVideoId) {
+        const ytCandidates = await ytdlService.searchYoutubeCandidates({
+          artist: userInput.artist || spotifyTrackMeta.artist,
+          title: userInput.title || spotifyTrackMeta.title,
+          allArtists: spotifyTrackMeta.allArtists,
+          isrc: spotifyTrackMeta.isrc,
+          durationMs: spotifyTrackMeta.durationMs,
+        });
+        if (ytCandidates.length === 0) {
+          throw new Error(`No YouTube results found for Spotify track "${spotifyTrackMeta.artist} - ${spotifyTrackMeta.title}".`);
+        }
+        resolvedYoutubeVideoId = await ytdlService.selectYoutubeCandidate(ytCandidates);
+      }
+    }
+
     console.log('-- Fetch YouTube oEmbed metadata');
-    const oembedMetadata = await ytdlService.getOembedMetadata(videoId);
-    const tempArtist = userInput.artist || oembedMetadata.artist || 'yt';
-    const tempTitle = userInput.title || oembedMetadata.title || 'media';
+    const oembedMetadata = await ytdlService.getOembedMetadata(resolvedYoutubeVideoId);
+    const tempArtist = userInput.artist || spotifyTrackMeta?.artist || oembedMetadata.artist || 'yt';
+    const tempTitle = userInput.title || spotifyTrackMeta?.title || oembedMetadata.title || 'media';
 
     let ytDlpMetadata = { artist: '', title: '', album: '', isArtTrack: false };
 
     if (video) {
-      const videoResult = await ytdlService.downloadVideoFromVideoId(videoId, tempArtist, tempTitle);
+      const videoResult = await ytdlService.downloadVideoFromVideoId(resolvedYoutubeVideoId, tempArtist, tempTitle);
       rawVideoFile = videoResult.filePath;
       ytDlpMetadata = videoResult.ytDlpMetadata;
 
@@ -206,7 +255,7 @@ const main = async () => {
         await extractAudioFromVideo(rawVideoFile, rawAudioFile);
       }
     } else {
-      const audioResult = await ytdlService.downloadAudioFromVideoId(videoId, tempArtist, tempTitle);
+      const audioResult = await ytdlService.downloadAudioFromVideoId(resolvedYoutubeVideoId, tempArtist, tempTitle);
       rawAudioFile = audioResult.filePath;
       ytDlpMetadata = audioResult.ytDlpMetadata;
     }
@@ -218,7 +267,15 @@ const main = async () => {
     const mediaForDuration = rawAudioFile || rawVideoFile;
     const audioDurationSec = mediaForDuration ? await getMediaDuration(mediaForDuration) : null;
 
-    const merged = ytdlService.mergeMetadata({ artist: userInput.artist, title: userInput.title, album: userInput.album }, oembedMetadata, ytDlpMetadata);
+    const merged = ytdlService.mergeMetadata(
+      {
+        artist: userInput.artist || spotifyTrackMeta?.artist || '',
+        title: userInput.title || spotifyTrackMeta?.title || '',
+        album: userInput.album || spotifyTrackMeta?.album || '',
+      },
+      oembedMetadata,
+      ytDlpMetadata,
+    );
 
     let searchResults = [];
     let searchQuery = {
@@ -230,6 +287,9 @@ const main = async () => {
     if (provider === 'itunes' && itunesUrl) {
       console.log('-- Lookup tags from iTunes URL/ID');
       searchResults = await itunesService.lookupByUrlOrId(itunesUrl);
+    } else if (provider === 'spotify' && spotifyTrackMeta && spotifyTrackMeta.artist && spotifyTrackMeta.title) {
+      console.log('-- Using tags from Spotify track URL');
+      searchResults = [spotifyTrackMeta];
     } else {
       searchQuery = await promptTrackMetadata(searchQuery);
 
