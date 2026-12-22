@@ -1,62 +1,157 @@
-const { exec } = require('node:child_process');
-const { promisify } = require('node:util');
+const { execCommand } = require('./processHelper');
+const { createProgressBar } = require('./progressHelper');
 
-const child_process_exec = promisify(exec);
+const MP4_COMPATIBLE_AUDIO_CODECS = new Set(['aac', 'alac']);
 
 /**
  * @typedef {object} ffmpegMetadata
- * @property {string} title
- * @property {string} artist
- * @property {string} album
- * @property {number} date
- * @property {number} track
- * @property {string} genre
+ * @property {string} [title]
+ * @property {string} [artist]
+ * @property {string} [album]
+ * @property {number | string} [date]
+ * @property {number | string} [track]
+ * @property {string} [genre]
  */
 
 /**
- * @param {string} command
- * @returns {string}
+ * Detect the first audio stream codec name via ffprobe (e.g. 'aac', 'opus', 'vorbis').
+ * @param {string} inputFile
+ * @returns {Promise<string | null>}
  */
-const execCommand = async (command) => {
-  const { stdout } = await child_process_exec(command);
-  return stdout;
+const getAudioCodec = async (inputFile) => {
+  const stdout = await execCommand('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_name', '-of', 'default=noprint_wrappers=1:nokey=1', inputFile]);
+  const codec = stdout.trim().toLowerCase();
+  return codec || null;
+};
+
+/**
+ * Detect media duration in seconds via ffprobe.
+ * @param {string} inputFile
+ * @returns {Promise<number | null>}
+ */
+const getMediaDuration = async (inputFile) => {
+  const stdout = await execCommand('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', inputFile]);
+  const duration = Number.parseFloat(stdout.trim());
+  return Number.isFinite(duration) && duration > 0 ? duration : null;
 };
 
 /**
  * @param {ffmpegMetadata} metadata
- * @returns {string}
+ * @returns {string[]}
  */
-const metadataToString = (metadata) => {
-  let str = '';
+const buildMetadataArgs = (metadata) => {
+  const args = [];
   for (const [key, value] of Object.entries(metadata)) {
-    str += `-metadata ${key}="${value}" `;
+    if (value === undefined || value === null || value === '') {
+      continue;
+    }
+    args.push('-metadata', `${key}=${value}`);
   }
-  return str.trim();
+  return args;
 };
 
 /**
- * @param {string} inputVideoFile
+ * Extract/convert audio to .m4a without re-encoding if already AAC/ALAC,
+ * or encode at 320 kbps AAC when source is Opus/Vorbis/other (with progress bar).
+ * @param {string} inputMediaFile
  * @param {string} outputAudioFile
  * @returns {Promise<string>}
  */
-const extractAudioFromVideo = async (inputVideoFile, outputAudioFile) => {
-  const command = `ffmpeg -y -i "${inputVideoFile}" -vn -codec copy "${outputAudioFile}"`;
-  return await execCommand(command);
+const extractAudioFromVideo = async (inputMediaFile, outputAudioFile) => {
+  const codec = await getAudioCodec(inputMediaFile);
+  const needsReencode = !(codec && MP4_COMPATIBLE_AUDIO_CODECS.has(codec));
+  const audioCodecArgs = needsReencode ? ['-c:a', 'aac', '-b:a', '320k'] : ['-c:a', 'copy'];
+
+  if (!needsReencode) {
+    const args = ['-y', '-i', inputMediaFile, '-vn', ...audioCodecArgs, '-movflags', '+faststart', outputAudioFile];
+    return execCommand('ffmpeg', args);
+  }
+
+  const durationSec = await getMediaDuration(inputMediaFile);
+  if (!durationSec) {
+    const args = ['-y', '-i', inputMediaFile, '-vn', ...audioCodecArgs, '-movflags', '+faststart', outputAudioFile];
+    return execCommand('ffmpeg', args);
+  }
+
+  const durationUs = durationSec * 1_000_000;
+  const progressBar = createProgressBar('Converting to AAC');
+  let currentSpeed = '';
+
+  const args = ['-y', '-i', inputMediaFile, '-vn', ...audioCodecArgs, '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', outputAudioFile];
+
+  try {
+    const stdout = await execCommand('ffmpeg', args, {
+      onStdoutLine: (line) => {
+        const sepIndex = line.indexOf('=');
+        if (sepIndex === -1) {
+          return;
+        }
+        const key = line.slice(0, sepIndex).trim();
+        const value = line.slice(sepIndex + 1).trim();
+
+        if (key === 'speed' && value && value !== 'N/A') {
+          currentSpeed = value;
+        } else if (key === 'out_time_us') {
+          const outTimeUs = Number.parseInt(value, 10);
+          if (Number.isFinite(outTimeUs) && outTimeUs >= 0) {
+            const percent = Math.min(100, (outTimeUs / durationUs) * 100);
+            progressBar.update(percent, currentSpeed ? `speed ${currentSpeed}` : '');
+          }
+        } else if (key === 'progress' && value === 'end') {
+          progressBar.complete(currentSpeed ? `speed ${currentSpeed}` : '');
+        }
+      },
+    });
+    progressBar.complete(currentSpeed ? `speed ${currentSpeed}` : '');
+    return stdout;
+  } finally {
+    progressBar.stop();
+  }
 };
 
 /**
+ * Write metadata tags and optional cover art into an .m4a audio file.
  * @param {string} inputAudioFile
- * @param {string} coverFile
+ * @param {string | null} coverFile
  * @param {ffmpegMetadata} metadata
  * @param {string} outputAudioFile
  * @returns {Promise<string>}
  */
 const writeTagsToAudioFile = async (inputAudioFile, coverFile, metadata, outputAudioFile) => {
-  const command = `ffmpeg -y -i "${inputAudioFile}" -i "${coverFile}" -map 0 -map 1 -codec copy -disposition:v:0 attached_pic -write_id3v2 1 ${metadataToString(metadata)} "${outputAudioFile}"`;
-  return await execCommand(command);
+  const args = ['-y', '-i', inputAudioFile];
+  if (coverFile) {
+    args.push('-i', coverFile, '-map', '0:a', '-map', '1:v', '-codec', 'copy', '-disposition:v:0', 'attached_pic');
+  } else {
+    args.push('-map', '0:a', '-codec', 'copy');
+  }
+  args.push(...buildMetadataArgs(metadata), '-movflags', '+faststart', outputAudioFile);
+  return execCommand('ffmpeg', args);
+};
+
+/**
+ * Write metadata tags (and optional cover art attachment) into an .mp4 video file without re-encoding.
+ * @param {string} inputVideoFile
+ * @param {string | null} coverFile
+ * @param {ffmpegMetadata} metadata
+ * @param {string} outputVideoFile
+ * @returns {Promise<string>}
+ */
+const writeTagsToVideoFile = async (inputVideoFile, coverFile, metadata, outputVideoFile) => {
+  const args = ['-y', '-i', inputVideoFile];
+  if (coverFile) {
+    args.push('-i', coverFile, '-map', '0:v:0', '-map', '0:a:0?', '-map', '1:v:0', '-codec', 'copy', '-disposition:v:1', 'attached_pic');
+  } else {
+    args.push('-map', '0', '-codec', 'copy');
+  }
+  args.push(...buildMetadataArgs(metadata), '-movflags', '+faststart', outputVideoFile);
+  return execCommand('ffmpeg', args);
 };
 
 module.exports = {
+  buildMetadataArgs,
   extractAudioFromVideo,
+  getAudioCodec,
+  getMediaDuration,
   writeTagsToAudioFile,
+  writeTagsToVideoFile,
 };

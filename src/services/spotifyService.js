@@ -1,6 +1,4 @@
-const { createWriteStream } = require('node:fs');
 const { readFile } = require('node:fs/promises');
-const https = require('node:https');
 const path = require('node:path');
 
 const prompts = require('prompts');
@@ -9,7 +7,7 @@ const { clientId, clientSecret } = require('./spotify.secret');
 const { isFileExists, writeFile } = require('../helpers/fsHelper');
 
 const spotifyCacheFile = path.join(__dirname, '../../.cache/spotify.json');
-const spotifyResults = path.join(__dirname, '../../.cache/spotifyResults.json');
+const spotifyResultsFile = path.join(__dirname, '../../.cache/spotifyResults.json');
 const spotifyApiBaseUrl = 'https://api.spotify.com/v1';
 
 /**
@@ -17,16 +15,16 @@ const spotifyApiBaseUrl = 'https://api.spotify.com/v1';
  * @property {string} title
  * @property {string} artist
  * @property {string} album
- * @property {number} releaseYear
+ * @property {number | undefined} releaseYear
  * @property {number} trackNumber
- * @property {number} duration
- * @property {string} coverUrl
+ * @property {string} duration
+ * @property {string | null} coverUrl
  * @property {string} genre
  */
 
 /**
  * @typedef {object} SpotifyQueryParams
- * @property {string} [title]
+ * @property {string} [track]
  * @property {string} [artist]
  * @property {string} [album]
  */
@@ -74,30 +72,31 @@ class SpotifyService {
    * @returns {Promise<void>}
    */
   async refreshAccessToken() {
-    try {
-      const basicAuthHeader = `Basic ${new Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}`;
-      const response = await fetch('https://accounts.spotify.com/api/token', {
-        method: 'POST',
-        headers: {
-          Authorization: basicAuthHeader,
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Accept: 'application/json',
-        },
-        body: 'grant_type=client_credentials',
-      });
-
-      if (response.status === 200) {
-        const data = await response.json();
-        this.spotifyCredentials.accessToken = `${data.token_type} ${data.access_token}`;
-        this.spotifyCredentials.expirationDate = Date.now() + 3_590_000;
-        await writeFile(spotifyCacheFile, JSON.stringify(this.spotifyCredentials, null, 2));
-      } else {
-        throw new Error(`Unable to refresh access token, request failed with error code ${response.status}`);
-      }
-    } catch (err) {
-      console.error(err);
-      process.exit();
+    if (!clientId || !clientSecret) {
+      throw new Error('Missing Spotify clientId or clientSecret in src/services/spotify.secret.js');
     }
+
+    const basicAuthHeader = `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}`;
+    const response = await fetch('https://accounts.spotify.com/api/token', {
+      method: 'POST',
+      headers: {
+        Authorization: basicAuthHeader,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+      },
+      body: 'grant_type=client_credentials',
+    });
+
+    if (!response.ok) {
+      const errorBody = await response.text();
+      throw new Error(`Unable to refresh Spotify access token (${response.status} ${response.statusText}): ${errorBody}`);
+    }
+
+    const data = await response.json();
+    const expiresInMs = Number(data.expires_in || 3600) * 1000 - 10_000;
+    this.spotifyCredentials.accessToken = `${data.token_type} ${data.access_token}`;
+    this.spotifyCredentials.expirationDate = Date.now() + expiresInMs;
+    await writeFile(spotifyCacheFile, JSON.stringify(this.spotifyCredentials, null, 2));
   }
 
   /**
@@ -106,9 +105,10 @@ class SpotifyService {
    * @returns {string}
    */
   msToReadableString(ms) {
-    const minutes = Math.floor(ms / 60000);
-    const seconds = ((ms % 60000) / 1000).toFixed(0);
-    return `${minutes}:${seconds < 10 ? '0' : ''}${seconds}`;
+    const totalSeconds = Math.floor(Math.max(0, ms) / 1000);
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return `${minutes}:${String(seconds).padStart(2, '0')}`;
   }
 
   /**
@@ -117,34 +117,37 @@ class SpotifyService {
    * @returns {SpotifyTags}
    */
   cleanSpotifyItem(item) {
+    const releaseDate = item.album?.release_date || '';
+    const parsedYear = Number(releaseDate.split('-')[0]);
     return {
-      title: item.name,
-      artist: item.album.artists[0].name,
-      album: item.album.name,
-      releaseYear: Number(item.album.release_date.split('-')[0]),
-      trackNumber: Number(item.track_number),
-      duration: this.msToReadableString(item.duration_ms),
-      coverUrl: item.album.images[0].url,
+      title: item.name || '',
+      artist: item.artists?.[0]?.name || item.album?.artists?.[0]?.name || '',
+      album: item.album?.name || '',
+      releaseYear: Number.isFinite(parsedYear) && parsedYear > 0 ? parsedYear : undefined,
+      trackNumber: Number(item.track_number) || 1,
+      duration: this.msToReadableString(item.duration_ms || 0),
+      coverUrl: item.album?.images?.[0]?.url || null,
       genre: '',
     };
   }
 
   /**
-   * @private
    * @returns {Promise<void>}
    */
   async init() {
-    // Load credentials from cache
     const isSpotifyCacheFileExists = await isFileExists(spotifyCacheFile);
     if (isSpotifyCacheFileExists) {
-      const spotifyCredentials = JSON.parse(await readFile(spotifyCacheFile));
-      if (Number(spotifyCredentials.expirationDate) > Date.now()) {
-        this.spotifyCredentials.accessToken = spotifyCredentials.accessToken;
-        this.spotifyCredentials.expirationDate = Number(spotifyCredentials.expirationDate);
-        return;
+      try {
+        const spotifyCredentials = JSON.parse((await readFile(spotifyCacheFile)).toString());
+        if (spotifyCredentials.accessToken && Number(spotifyCredentials.expirationDate) > Date.now()) {
+          this.spotifyCredentials.accessToken = spotifyCredentials.accessToken;
+          this.spotifyCredentials.expirationDate = Number(spotifyCredentials.expirationDate);
+          return;
+        }
+      } catch {
+        // Ignore corrupted cache file and refresh token
       }
     }
-    // If cache file not exists or access token is expired
     console.log('SpotifyService:init:refreshAccessToken');
     await this.refreshAccessToken();
   }
@@ -154,51 +157,47 @@ class SpotifyService {
    * @returns {Promise<SpotifyTags[]>}
    */
   async searchForItem({ artist, album, track }) {
-    const searchParams = {
-      q: 'remaster',
-      type: 'track',
-      market: 'FR',
-      limit: 25,
-    };
+    const queryParts = [];
+    if (track) {
+      queryParts.push(`track:${track}`);
+    }
     if (artist) {
-      searchParams.q += ` artist:${artist}`;
+      queryParts.push(`artist:${artist}`);
     }
     if (album) {
-      searchParams.q += ` album:${album}`;
+      queryParts.push(`album:${album}`);
     }
-    if (track) {
-      searchParams.q += ` track:${track}`;
+    if (queryParts.length === 0) {
+      throw new Error('At least one of track, artist, or album is required to search Spotify.');
     }
-    searchParams.q = searchParams.q.replaceAll(' ', '%20');
-    console.log('SpotifyService:searchForItem:', { query: searchParams.q });
+
+    const searchParams = new URLSearchParams({
+      q: queryParts.join(' '),
+      type: 'track',
+      market: 'FR',
+      limit: '25',
+    });
+    console.log('SpotifyService:searchForItem:', { query: queryParts.join(' ') });
 
     const accessToken = await this.getAccessToken();
+    const response = await fetch(`${spotifyApiBaseUrl}/search?${searchParams.toString()}`, {
+      method: 'GET',
+      headers: {
+        Authorization: accessToken,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+    });
 
-    try {
-      const response = await fetch(`${spotifyApiBaseUrl}/search?${new URLSearchParams(searchParams).toString()}`, {
-        method: 'GET',
-        headers: {
-          Authorization: accessToken,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-      });
-
-      if (response.status === 200) {
-        const data = await response.json();
-        await writeFile(spotifyResults, JSON.stringify(data, null, 2));
-        const results = [];
-        for (const rawItem of data.tracks.items) {
-          results.push(this.cleanSpotifyItem(rawItem));
-        }
-        return results;
-      }
-      console.log(JSON.stringify(response, null, 2));
-      throw new Error(`Unable to search for item, request failed with error code ${response.status}`);
-    } catch (err) {
-      console.error(err);
-      process.exit();
+    if (!response.ok) {
+      const errorBody = await response.text();
+      throw new Error(`Unable to search Spotify (${response.status} ${response.statusText}): ${errorBody}`);
     }
+
+    const data = await response.json();
+    await writeFile(spotifyResultsFile, JSON.stringify(data, null, 2));
+    const items = data.tracks?.items || [];
+    return items.map((rawItem) => this.cleanSpotifyItem(rawItem));
   }
 
   /**
@@ -206,45 +205,62 @@ class SpotifyService {
    * @returns {Promise<SpotifyTags>}
    */
   async selectTagsFromResults(results) {
-    const choices = [];
-    for (const [index, result] of results.entries()) {
-      // #index - title - artist - album - releaseYear - trackNumber - duration
-      choices.push({
-        title: `#${(index + 1).toString().padStart(2, '0')}: ${result.title} - ${result.artist} - ${result.album} - ${result.releaseYear} - ${result.trackNumber} - ${result.duration}`,
-        value: index,
-      });
+    if (!results || results.length === 0) {
+      throw new Error('No tracks found on Spotify for the given query.');
     }
-    const { selectedTags } = await prompts([
+
+    const choices = results.map((result, index) => ({
+      title: `#${String(index + 1).padStart(2, '0')}: ${result.title} - ${result.artist} - ${result.album} - ${result.releaseYear ?? 'N/A'} - #${result.trackNumber} - ${result.duration}`,
+      value: index,
+    }));
+
+    let cancelled = false;
+    const { selectedTags } = await prompts(
+      [
+        {
+          type: 'select',
+          name: 'selectedTags',
+          message: 'Select tags from Spotify:',
+          choices,
+        },
+      ],
       {
-        type: 'select',
-        name: 'selectedTags',
-        message: 'Select tags from Spotify:',
-        choices,
+        onCancel: () => {
+          cancelled = true;
+        },
       },
-    ]);
+    );
+
+    if (cancelled || selectedTags === undefined) {
+      throw new Error('Spotify tag selection was cancelled by user.');
+    }
+
     return results[selectedTags];
   }
 
   /**
-   * @param {*} coverFile
-   * @param {*} coverUrl
-   * @returns {Promise<void>}
+   * @param {string} coverFile
+   * @param {string | null} coverUrl
+   * @returns {Promise<string | null>}
    */
   async downloadCoverFromUrl(coverFile, coverUrl) {
-    await new Promise((resolve, reject) => {
-      const request = https.get(coverUrl, (response) => {
-        response.pipe(createWriteStream(coverFile));
-        response.on('end', () => {
-          console.log('Cover image downloaded successfully');
-          resolve();
-        });
-      });
-      request.on('error', (err) => {
-        console.error(`Error downloading cover image: ${err}`);
-        reject(err);
-      });
-    });
+    if (!coverUrl) {
+      return null;
+    }
+
+    const response = await fetch(coverUrl);
+    if (!response.ok) {
+      throw new Error(`Failed to download cover image (${response.status} ${response.statusText})`);
+    }
+
+    const buffer = Buffer.from(await response.arrayBuffer());
+    await writeFile(coverFile, buffer);
+    console.log('Cover image downloaded successfully');
+    return coverFile;
   }
 }
 
-module.exports = { spotifyService: SpotifyService.getInstance() };
+module.exports = {
+  SpotifyService,
+  spotifyService: SpotifyService.getInstance(),
+};

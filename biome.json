@@ -1,16 +1,9 @@
 {
   "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
   "files": {
-    "ignore": [
-      ".git",
-      ".cache",
-      ".vscode",
-      "**/*.json"
-    ]
+    "includes": ["**", "!**/.git", "!**/.cache", "!**/.vscode", "!**/*.json"]
   },
-  "organizeImports": {
-    "enabled": false
-  },
+  "assist": { "actions": { "source": { "organizeImports": "off" } } },
   "linter": {
     "rules": {
       "complexity": {

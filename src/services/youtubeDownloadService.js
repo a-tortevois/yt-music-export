@@ -1,18 +1,26 @@
-const { createWriteStream } = require('node:fs');
+const { mkdir, readFile, readdir } = require('node:fs/promises');
 const path = require('node:path');
 
-const cliProgress = require('cli-progress');
-const ytdl = require('ytdl-core');
+const { extractAudioFromVideo } = require('../helpers/ffmpegHelper');
+const { isFileExists, safeRemove, sanitizeFileName } = require('../helpers/fsHelper');
+const { execCommand } = require('../helpers/processHelper');
+const { createProgressBar } = require('../helpers/progressHelper');
 
-const { deepSearchForKey } = require('../helpers/objectHelper');
-const { writeFile } = require('../helpers/fsHelper');
-
-const videoInfoCacheFile = path.join(__dirname, '../../.cache/videoInfo.json');
+const cacheDir = path.join(__dirname, '../../.cache');
 
 /**
  * @typedef {object} ytMetadata
  * @property {string} title
  * @property {string} artist
+ * @property {string} album
+ */
+
+/**
+ * @typedef {object} OembedMetadata
+ * @property {string} rawTitle
+ * @property {string} authorName
+ * @property {string} artist
+ * @property {string} title
  * @property {string} album
  */
 
@@ -31,115 +39,376 @@ class YoutubeDownloadService {
   }
 
   /**
-   * @param {ytdl.videoInfo} videoInfo
-   * @returns {ytMetadata}
+   * Extract a YouTube video URL from a raw ID or full YouTube URL.
+   * @param {string} input
+   * @returns {string}
    */
-  getMetadataFromVideoInfo(videoInfo) {
-    /** @type {ytMetadata} */
-    // const metadata = {
-    //   title: videoInfo.videoDetails.title,
-    //   artist: videoInfo.videoDetails.ownerChannelName,
-    //   album: null
-    // };
-    // const keySearched = 'secondaryResults';
-    // const results = deepSearchForKey(videoInfo, keySearched);
-    // const videoData = results.secondaryResults.results.filter((obj) => obj.compactVideoRenderer.videoId === 'AKIABYRBRyg');
-    // console.log(videoData);
-    // for (const row of videoDescriptionMusicSectionRenderer?.carouselLockups?.[0]?.carouselLockupRenderer?.infoRows) {
-    //   switch (row.infoRowRenderer.title.simpleText) {
-    //     case 'SONG': {
-    //       metadata.title = row.infoRowRenderer.defaultMetadata.simpleText;
-    //       break;
-    //     }
-    //     case 'ARTIST': {
-    //       metadata.artist = row.infoRowRenderer.defaultMetadata.simpleText; // runs[0].text;
-    //       // metadata.artist = row.infoRowRenderer.defaultMetadata.runs[0].text;
-    //       break;
-    //     }
-    //     case 'ALBUM': {
-    //       metadata.album = row.infoRowRenderer.defaultMetadata.simpleText;
-    //       break;
-    //     }
-    //   }
-    // }
-    // return metadata;
+  normalizeVideoUrl(input) {
+    const trimmed = String(input || '').trim();
+    if (!trimmed) {
+      throw new Error('No YouTube videoId or URL provided.');
+    }
+    if (/^https?:\/\//i.test(trimmed)) {
+      return trimmed;
+    }
+    return `https://www.youtube.com/watch?v=${trimmed}`;
   }
 
   /**
-   * @private
-   * @param {string} videoUrl
+   * @param {string} authorName
+   * @returns {string}
    */
-  async getMetadataFromVideoUrl(videoUrl) {
-    try {
-      console.log(`https://www.youtube.com/oembed?url=${encodeURIComponent(videoUrl)}&format=json`);
-      const params = { method: 'GET' };
-      const res = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(videoUrl)}&format=json`, params);
-      if (res.status === 200) {
-        const metadata = await res.json();
-        console.log(metadata);
+  cleanAuthorName(authorName) {
+    return String(authorName || '')
+      .replace(/\s*-\s*Topic$/i, '')
+      .replace(/\s+VEVO$/i, '')
+      .trim();
+  }
+
+  /**
+   * Strip common YouTube noise tags from video titles.
+   * @param {string} rawTitle
+   * @returns {string}
+   */
+  cleanYoutubeTitle(rawTitle) {
+    return String(rawTitle || '')
+      .replace(/\s*[[(](?:official\s*(?:music\s*)?(?:video|audio|lyric(?:s)?\s*video|visualizer)|clip\s*officiel|lyric(?:s)?|audio|hd|4k|hq|mv)[\])]/gi, '')
+      .replace(/\s+(?:official\s*(?:music\s*)?(?:video|audio)|clip\s*officiel)$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  /**
+   * Parse artist & title from YouTube oEmbed title and author_name.
+   * @param {string} rawTitle
+   * @param {string} authorName
+   * @returns {OembedMetadata}
+   */
+  parseTitleAndAuthor(rawTitle, authorName) {
+    const cleanedTitle = this.cleanYoutubeTitle(rawTitle);
+    const cleanedAuthor = this.cleanAuthorName(authorName);
+
+    const dashMatch = cleanedTitle.match(/^(.+?)\s+[-–—]\s+(.+)$/);
+    if (dashMatch) {
+      return {
+        rawTitle: String(rawTitle || ''),
+        authorName: String(authorName || ''),
+        artist: dashMatch[1].trim(),
+        title: dashMatch[2].trim(),
+        album: '',
+      };
+    }
+
+    return {
+      rawTitle: String(rawTitle || ''),
+      authorName: String(authorName || ''),
+      artist: cleanedAuthor,
+      title: cleanedTitle,
+      album: '',
+    };
+  }
+
+  /**
+   * Fetch quick metadata from YouTube oEmbed endpoint and validate URL accessibility.
+   * @param {string} videoIdOrUrl
+   * @returns {Promise<OembedMetadata>}
+   */
+  async getOembedMetadata(videoIdOrUrl) {
+    const videoUrl = this.normalizeVideoUrl(videoIdOrUrl);
+    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(videoUrl)}&format=json`;
+
+    const response = await fetch(oembedUrl, { method: 'GET' });
+    if (response.status === 404 || response.status === 400) {
+      throw new Error(`YouTube video not found or invalid URL (${response.status}): ${videoUrl}`);
+    }
+    if (response.status === 401 || response.status === 403) {
+      console.warn(`[WARN] YouTube oEmbed unavailable (${response.status} - embedding may be disabled). Falling back to yt-dlp metadata.`);
+      return { rawTitle: '', authorName: '', artist: '', title: '', album: '' };
+    }
+    if (!response.ok) {
+      console.warn(`[WARN] YouTube oEmbed request failed (${response.status} ${response.statusText}). Continuing with yt-dlp.`);
+      return { rawTitle: '', authorName: '', artist: '', title: '', album: '' };
+    }
+
+    const data = await response.json();
+    const parsed = this.parseTitleAndAuthor(data.title, data.author_name);
+    console.log('YouTube oEmbed:', { rawTitle: parsed.rawTitle, authorName: parsed.authorName, artist: parsed.artist, title: parsed.title });
+    return parsed;
+  }
+  /**
+   * Extract structured music metadata from yt-dlp .info.json.
+   * @param {*} ytInfoJson
+   * @returns {ytMetadata}
+   */
+  extractStructuredMetadata(ytInfoJson) {
+    if (!ytInfoJson || typeof ytInfoJson !== 'object') {
+      return { artist: '', title: '', album: '' };
+    }
+
+    let title = String(ytInfoJson.track || '').trim();
+    let artist = String(ytInfoJson.artist || (Array.isArray(ytInfoJson.artists) ? ytInfoJson.artists[0] : '') || '').trim();
+    let album = String(ytInfoJson.album || '').trim();
+
+    if ((!title || !artist || !album) && typeof ytInfoJson.description === 'string' && ytInfoJson.description.includes('Provided to YouTube by')) {
+      const lines = ytInfoJson.description
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      const trackLineIndex = lines.findIndex((line) => line.includes('·'));
+      if (trackLineIndex !== -1) {
+        const parts = lines[trackLineIndex].split('·').map((part) => part.trim());
+        if (!title && parts[0]) {
+          title = parts[0];
+        }
+        if (!artist && parts[1]) {
+          artist = parts[1];
+        }
+        if (!album && lines[trackLineIndex + 1] && !lines[trackLineIndex + 1].startsWith('℗')) {
+          album = lines[trackLineIndex + 1];
+        }
       }
-    } catch (err) {
-      console.error('getMetadataFromVideoUrl error: ', err);
+    }
+
+    return { artist, title, album };
+  }
+
+  /**
+   * Merge metadata following strict priority:
+   * 1. User explicit values (CLI / info.json)
+   * 2. Cleaned YouTube oEmbed
+   * 3. yt-dlp structured .info.json
+   * Logs a warning whenever non-empty values differ between layers.
+   * @param {Partial<ytMetadata>} userMeta
+   * @param {Partial<ytMetadata>} oembedMeta
+   * @param {Partial<ytMetadata>} ytDlpMeta
+   * @returns {{ artist: string, title: string, album: string, warnings: string[] }}
+   */
+  mergeMetadata(userMeta = {}, oembedMeta = {}, ytDlpMeta = {}) {
+    const normalize = (val) =>
+      String(val || '')
+        .trim()
+        .replace(/\s+/g, ' ')
+        .toLowerCase();
+
+    const warnings = [];
+    const resolved = { artist: '', title: '', album: '' };
+
+    for (const field of ['artist', 'title', 'album']) {
+      const layers = [
+        { source: 'user', value: String(userMeta[field] || '').trim() },
+        { source: 'oEmbed', value: String(oembedMeta[field] || '').trim() },
+        { source: 'yt-dlp', value: String(ytDlpMeta[field] || '').trim() },
+      ].filter((layer) => layer.value.length > 0);
+
+      if (layers.length === 0) {
+        resolved[field] = '';
+        continue;
+      }
+
+      const winner = layers[0];
+      resolved[field] = winner.value;
+
+      const uniqueNormalized = new Set(layers.map((layer) => normalize(layer.value)));
+      if (uniqueNormalized.size > 1) {
+        const details = layers.map((layer) => `${layer.source}="${layer.value}"`).join(' vs ');
+        const warning = `[WARN] Metadata mismatch for "${field}": ${details} -> keeping "${winner.value}" (from ${winner.source})`;
+        console.warn(warning);
+        warnings.push(warning);
+      }
+    }
+
+    return { ...resolved, warnings };
+  }
+
+  /**
+   * Run yt-dlp with a terminal progress bar parsed from structured stdout progress lines.
+   * @private
+   * @param {string[]} args
+   * @returns {Promise<void>}
+   */
+  async runYtDlp(args) {
+    const progressPrefix = '__YTDLP_PROGRESS__:';
+    const ytDlpArgs = ['--newline', '--progress', '--progress-template', `download:${progressPrefix}%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.ext)s`, ...args];
+
+    let progressBar = createProgressBar('Downloading');
+    let lastExt = '';
+
+    const cleanField = (val) => {
+      const trimmed = String(val || '').trim();
+      return !trimmed || trimmed === 'NA' || trimmed === 'N/A' || trimmed === 'Unknown' ? '' : trimmed;
+    };
+
+    try {
+      await execCommand('yt-dlp', ytDlpArgs, {
+        onStdoutLine: (line) => {
+          if (!line.startsWith(progressPrefix)) {
+            return;
+          }
+          const payload = line.slice(progressPrefix.length);
+          const [percentRaw, speedRaw, etaRaw, extRaw] = payload.split('|');
+          const percent = Number.parseFloat(
+            String(percentRaw || '')
+              .replace('%', '')
+              .trim(),
+          );
+          if (!Number.isFinite(percent)) {
+            return;
+          }
+
+          const ext = cleanField(extRaw);
+          if (ext && lastExt && ext !== lastExt && progressBar.getPercent() >= 0) {
+            progressBar.complete();
+            progressBar = createProgressBar(`Downloading (${ext})`);
+          } else if (ext && !lastExt) {
+            progressBar.setLabel(`Downloading (${ext})`);
+          }
+          if (ext) {
+            lastExt = ext;
+          }
+
+          const speed = cleanField(speedRaw);
+          const eta = cleanField(etaRaw);
+          const details = [speed, eta ? `ETA ${eta}` : ''].filter(Boolean).join(' | ');
+
+          progressBar.update(percent, details);
+        },
+        onStderrLine: (line) => {
+          const trimmed = line.trim();
+          if (trimmed && /^warning:/i.test(trimmed)) {
+            progressBar.clearLine();
+            console.warn(trimmed);
+          }
+        },
+      });
+      if (progressBar.getPercent() >= 0) {
+        progressBar.complete();
+      }
+    } finally {
+      progressBar.stop();
     }
   }
 
   /**
-   * @param {string} videoId
-   * @param {string} artist
-   * @param {string} title
-   * @returns {Promise<[string, ytMetadata]>}
+   * Remove any stale cache files matching a prefix before a new yt-dlp download.
+   * @private
+   * @param {string} prefix
+   * @returns {Promise<void>}
    */
-  async downloadFromVideoId(videoId, artist, title) {
-    const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
-    // TODO check videoUrl
-    // const isVideoUrlValid = ytdl.validateURL(videoUrl);
-    // console.log(isVideoUrlValid);
-    const videoInfo = await ytdl.getInfo(videoUrl);
-    await writeFile(videoInfoCacheFile, JSON.stringify({ info: videoInfo }, null, 2));
+  async cleanupPrefix(prefix) {
+    const entries = await readdir(cacheDir);
+    await Promise.all(entries.filter((entry) => entry.startsWith(prefix)).map((entry) => safeRemove(path.join(cacheDir, entry))));
+  }
 
-    await this.getMetadataFromVideoUrl(videoUrl);
+  /**
+   * Locate the downloaded media file in .cache matching the given prefix (excluding .info.json).
+   * @private
+   * @param {string} prefix
+   * @returns {Promise<string>}
+   */
+  async findDownloadedFile(prefix) {
+    const entries = await readdir(cacheDir);
+    const match = entries.find((entry) => entry.startsWith(prefix) && !entry.endsWith('.part') && !entry.endsWith('.ytdl') && !entry.endsWith('.info.json'));
+    if (!match) {
+      throw new Error(`Downloaded file not found in .cache for prefix: ${prefix}`);
+    }
+    return path.join(cacheDir, match);
+  }
 
-    const videoFile = path.join(__dirname, `../../.cache/${artist}_${title}.mp4`);
+  /**
+   * Read and remove the .info.json generated by yt-dlp for the given prefix.
+   * @private
+   * @param {string} prefix
+   * @returns {Promise<ytMetadata>}
+   */
+  async readAndCleanupInfoJson(prefix) {
+    const entries = await readdir(cacheDir);
+    const infoEntry = entries.find((entry) => entry.startsWith(prefix) && entry.endsWith('.info.json'));
+    if (!infoEntry) {
+      return { artist: '', title: '', album: '' };
+    }
+    const infoPath = path.join(cacheDir, infoEntry);
+    try {
+      const rawJson = JSON.parse((await readFile(infoPath)).toString());
+      return this.extractStructuredMetadata(rawJson);
+    } catch {
+      return { artist: '', title: '', album: '' };
+    } finally {
+      await safeRemove(infoPath);
+    }
+  }
 
-    const progressBar = new cliProgress.SingleBar(
-      {
-        clearOnComplete: false,
-        hideCursor: true,
-        format: '[{bar}] | {percentage}% | {value}/{total} Mb',
-      },
-      cliProgress.Presets.legacy,
-    );
-    let progressBarIsStarted = false;
+  /**
+   * Download the highest quality audio stream available and ensure .m4a output.
+   * Also extracts structured metadata via --write-info-json in a single yt-dlp run.
+   * @param {string} videoIdOrUrl
+   * @param {string} [artist]
+   * @param {string} [title]
+   * @returns {Promise<{ filePath: string, ytDlpMetadata: ytMetadata }>}
+   */
+  async downloadAudioFromVideoId(videoIdOrUrl, artist = '', title = '') {
+    const videoUrl = this.normalizeVideoUrl(videoIdOrUrl);
+    await mkdir(cacheDir, { recursive: true });
 
-    await new Promise((resolve, reject) => {
-      const writableStream = createWriteStream(videoFile);
-      const readableStream = ytdl(videoUrl, { filter: (format) => format.container === 'mp4' && format.hasAudio && format.quality === 'medium' });
-      readableStream.pipe(writableStream);
-      readableStream.once('response', () => {
-        console.log(`-- Start to download video ${videoId} from Youtube`);
-      });
-      readableStream.on('progress', (_, downloaded, total) => {
-        if (!progressBarIsStarted) {
-          progressBar.start(Number((total / (1024 * 1024)).toFixed(2)), 0);
-          progressBarIsStarted = true;
-        }
-        progressBar.update(Number((downloaded / (1024 * 1024)).toFixed(2)));
-      });
-      readableStream.on('error', (err) => {
-        console.error(err);
-        reject(err);
-      });
-      writableStream.on('close', () => {
-        progressBar.stop();
-        resolve();
-      });
-      writableStream.on('error', (err) => {
-        console.error(err);
-        reject(err);
-      });
-    });
-    return videoFile;
+    const baseName = sanitizeFileName(`${artist}_${title}`) || 'audio_download';
+    const rawPrefix = `${baseName}.raw.`;
+    await this.cleanupPrefix(rawPrefix);
+
+    const outputTemplate = path.join(cacheDir, `${rawPrefix}%(ext)s`);
+    const finalM4aFile = path.join(cacheDir, `${baseName}.extracted.m4a`);
+    await safeRemove(finalM4aFile);
+
+    const args = ['--no-playlist', '--write-info-json', '-f', 'bestaudio/best', '-o', outputTemplate, videoUrl];
+
+    console.log(`-- Downloading best quality audio from YouTube via yt-dlp (${videoUrl})`);
+    await this.runYtDlp(args);
+
+    const ytDlpMetadata = await this.readAndCleanupInfoJson(rawPrefix);
+    const downloadedRawFile = await this.findDownloadedFile(rawPrefix);
+    try {
+      await extractAudioFromVideo(downloadedRawFile, finalM4aFile);
+    } finally {
+      await safeRemove(downloadedRawFile);
+    }
+
+    if (!(await isFileExists(finalM4aFile))) {
+      throw new Error(`Expected extracted .m4a file not found: ${finalM4aFile}`);
+    }
+
+    return { filePath: finalM4aFile, ytDlpMetadata };
+  }
+
+  /**
+   * Download the highest quality video + audio merged into .mp4 into .cache using yt-dlp.
+   * Also extracts structured metadata via --write-info-json in a single yt-dlp run.
+   * @param {string} videoIdOrUrl
+   * @param {string} [artist]
+   * @param {string} [title]
+   * @returns {Promise<{ filePath: string, ytDlpMetadata: ytMetadata }>}
+   */
+  async downloadVideoFromVideoId(videoIdOrUrl, artist = '', title = '') {
+    const videoUrl = this.normalizeVideoUrl(videoIdOrUrl);
+    await mkdir(cacheDir, { recursive: true });
+
+    const baseName = sanitizeFileName(`${artist}_${title}`) || 'video_download';
+    const videoPrefix = `${baseName}.rawvideo.`;
+    await this.cleanupPrefix(videoPrefix);
+
+    const outputTemplate = path.join(cacheDir, `${videoPrefix}%(ext)s`);
+    const expectedVideoFile = path.join(cacheDir, `${videoPrefix}mp4`);
+
+    const args = ['--no-playlist', '--write-info-json', '-f', 'bestvideo+bestaudio/best', '--merge-output-format', 'mp4', '-o', outputTemplate, videoUrl];
+
+    console.log(`-- Downloading best quality video from YouTube via yt-dlp (${videoUrl})`);
+    await this.runYtDlp(args);
+
+    const ytDlpMetadata = await this.readAndCleanupInfoJson(videoPrefix);
+    const filePath = (await isFileExists(expectedVideoFile)) ? expectedVideoFile : await this.findDownloadedFile(videoPrefix);
+
+    return { filePath, ytDlpMetadata };
   }
 }
 
-module.exports = { ytdlService: YoutubeDownloadService.getInstance() };
+module.exports = {
+  YoutubeDownloadService,
+  ytdlService: YoutubeDownloadService.getInstance(),
+};

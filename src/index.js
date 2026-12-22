@@ -1,74 +1,283 @@
-const { copyFile, readFile, rm } = require('node:fs/promises');
+const { copyFile, mkdir, readFile } = require('node:fs/promises');
 const path = require('node:path');
 
-const { extractAudioFromVideo, writeTagsToAudioFile } = require('./helpers/ffmpegHelper');
+const prompts = require('prompts');
+
+const { extractAudioFromVideo, writeTagsToAudioFile, writeTagsToVideoFile } = require('./helpers/ffmpegHelper');
+const { safeRemove, sanitizeFileName } = require('./helpers/fsHelper');
 const { spotifyService } = require('./services/spotifyService');
 const { ytdlService } = require('./services/youtubeDownloadService');
 
-const audioFileTmp = path.join(__dirname, '../.cache/audio.m4a');
-const coverFile = path.join(__dirname, '../.cache/cover.png');
-const outputFolder = 'D:\\Downloads';
+const cacheDir = path.join(__dirname, '../.cache');
+const coverFile = path.join(cacheDir, 'cover.jpg');
+const defaultOutputFolder = process.env.OUTPUT_DIR || 'D:\\Downloads';
+
+/**
+ * Parse CLI arguments (`--videoId`, `--url`, `--artist`, `--title`, `--album`, `--output`, `--video`, `--video-only`).
+ * Supports positional first arg as videoId/url for convenience.
+ * @param {string[]} argv
+ * @returns {{ videoId: string, artist: string, title: string, album: string, output: string, video: boolean | undefined, videoOnly: boolean | undefined }}
+ */
+const parseCliArgs = (argv) => {
+  const result = {
+    videoId: '',
+    artist: '',
+    title: '',
+    album: '',
+    output: '',
+    video: undefined,
+    videoOnly: undefined,
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (!arg.startsWith('--') && !result.videoId) {
+      result.videoId = arg;
+      continue;
+    }
+    const [flag, inlineValue] = arg.split('=', 2);
+    const key = flag.slice(2);
+
+    if (key === 'video') {
+      result.video = inlineValue === undefined ? true : inlineValue === 'true';
+      continue;
+    }
+    if (key === 'no-video') {
+      result.video = false;
+      continue;
+    }
+    if (key === 'video-only' || key === 'videoOnly') {
+      result.videoOnly = inlineValue === undefined ? true : inlineValue === 'true';
+      continue;
+    }
+
+    const value = inlineValue !== undefined ? inlineValue : argv[i + 1];
+    if (inlineValue === undefined && value !== undefined && !value.startsWith('--')) {
+      i += 1;
+    }
+    if (key === 'url' || key === 'videoId') {
+      result.videoId = value || '';
+    } else if (key in result) {
+      result[key] = value || '';
+    }
+  }
+
+  return result;
+};
+
+/**
+ * Resolve track inputs from CLI args, src/info.json, and interactive prompts as fallback.
+ * Priority: CLI > info.json > env/default > interactive prompt.
+ * @returns {Promise<{ videoId: string, artist: string, title: string, album: string, outputFolder: string, video: boolean, videoOnly: boolean }>}
+ */
+const resolveTrackInput = async () => {
+  const cliArgs = parseCliArgs(process.argv.slice(2));
+
+  let infoJson = {};
+  try {
+    infoJson = JSON.parse((await readFile(path.join(__dirname, 'info.json'))).toString());
+  } catch {
+    infoJson = {};
+  }
+
+  let videoId = cliArgs.videoId || infoJson.videoId || '';
+  const artist = cliArgs.artist || infoJson.artist || '';
+  const title = cliArgs.title || infoJson.title || '';
+  const album = cliArgs.album || infoJson.album || '';
+  const outputFolder = cliArgs.output || infoJson.output || defaultOutputFolder;
+  const videoOnly = cliArgs.videoOnly ?? Boolean(infoJson.videoOnly);
+  const video = videoOnly || (cliArgs.video ?? Boolean(infoJson.video));
+
+  if (!videoId) {
+    let cancelled = false;
+    const answers = await prompts([{ type: 'text', name: 'videoId', message: 'YouTube videoId or URL:' }], {
+      onCancel: () => {
+        cancelled = true;
+      },
+    });
+    if (cancelled) {
+      throw new Error('Input cancelled by user.');
+    }
+    videoId = answers.videoId || '';
+  }
+
+  if (!videoId.trim()) {
+    throw new Error('No videoId or URL provided!');
+  }
+
+  return {
+    videoId: videoId.trim(),
+    artist: artist.trim(),
+    title: title.trim(),
+    album: album.trim(),
+    outputFolder,
+    video,
+    videoOnly,
+  };
+};
+
+/**
+ * Prompt the user to fill or refine Spotify search metadata.
+ * @param {{ artist: string, title: string, album: string }} initial
+ * @param {boolean} [forceAll]
+ * @returns {Promise<{ artist: string, title: string, album: string }>}
+ */
+const promptTrackMetadata = async (initial, forceAll = false) => {
+  const questions = [];
+  if (forceAll || !initial.artist) {
+    questions.push({ type: 'text', name: 'artist', message: 'Artist:', initial: initial.artist });
+  }
+  if (forceAll || !initial.title) {
+    questions.push({ type: 'text', name: 'title', message: 'Track title:', initial: initial.title });
+  }
+  if (forceAll) {
+    questions.push({ type: 'text', name: 'album', message: 'Album (optional):', initial: initial.album });
+  }
+
+  if (questions.length === 0) {
+    return initial;
+  }
+
+  let cancelled = false;
+  const answers = await prompts(questions, {
+    onCancel: () => {
+      cancelled = true;
+    },
+  });
+  if (cancelled) {
+    throw new Error('Input cancelled by user.');
+  }
+
+  return {
+    artist: (answers.artist ?? initial.artist).trim(),
+    title: (answers.title ?? initial.title).trim(),
+    album: (answers.album ?? initial.album).trim(),
+  };
+};
 
 const main = async () => {
   console.time('exec_time');
 
-  const { videoId, artist, album, title } = JSON.parse((await readFile(path.join(__dirname, 'info.json'))).toString());
-  console.log(JSON.stringify({ videoId, artist, album, title }, null, 2));
+  const userInput = await resolveTrackInput();
+  const { videoId, outputFolder, video, videoOnly } = userInput;
+  console.log(JSON.stringify(userInput, null, 2));
 
-  // clear the console
-  process.stdout.write('\u001b[2J\u001b[0;0H');
+  let rawVideoFile = null;
+  let rawAudioFile = null;
+  let taggedAudioFile = null;
+  let taggedVideoFile = null;
+  let downloadedCover = null;
 
-  if (!videoId) {
-    throw new Error('No videoId found!');
+  try {
+    await spotifyService.init();
+
+    console.log('-- Fetch YouTube oEmbed metadata');
+    const oembedMetadata = await ytdlService.getOembedMetadata(videoId);
+    const tempArtist = userInput.artist || oembedMetadata.artist || 'yt';
+    const tempTitle = userInput.title || oembedMetadata.title || 'media';
+
+    let ytDlpMetadata = { artist: '', title: '', album: '' };
+
+    if (video) {
+      const videoResult = await ytdlService.downloadVideoFromVideoId(videoId, tempArtist, tempTitle);
+      rawVideoFile = videoResult.filePath;
+      ytDlpMetadata = videoResult.ytDlpMetadata;
+
+      if (!videoOnly) {
+        console.log('-- Extract best quality audio from downloaded video');
+        rawAudioFile = path.join(cacheDir, `${sanitizeFileName(`${tempArtist}_${tempTitle}`) || 'audio'}.extracted.m4a`);
+        await extractAudioFromVideo(rawVideoFile, rawAudioFile);
+      }
+    } else {
+      const audioResult = await ytdlService.downloadAudioFromVideoId(videoId, tempArtist, tempTitle);
+      rawAudioFile = audioResult.filePath;
+      ytDlpMetadata = audioResult.ytDlpMetadata;
+    }
+
+    const merged = ytdlService.mergeMetadata({ artist: userInput.artist, title: userInput.title, album: userInput.album }, oembedMetadata, ytDlpMetadata);
+
+    let searchQuery = await promptTrackMetadata({
+      artist: merged.artist,
+      title: merged.title,
+      album: merged.album,
+    });
+
+    if (!searchQuery.artist || !searchQuery.title) {
+      throw new Error('Both artist and track title are required to search Spotify.');
+    }
+
+    console.log('-- Get tags from Spotify');
+    let spotifyResults = await spotifyService.searchForItem({
+      artist: searchQuery.artist,
+      album: searchQuery.album,
+      track: searchQuery.title,
+    });
+
+    while (spotifyResults.length === 0) {
+      console.warn('[WARN] No tracks found on Spotify for current metadata. Please refine your search query.');
+      searchQuery = await promptTrackMetadata(searchQuery, true);
+      if (!searchQuery.artist && !searchQuery.title && !searchQuery.album) {
+        throw new Error('No search criteria provided for Spotify.');
+      }
+      spotifyResults = await spotifyService.searchForItem({
+        artist: searchQuery.artist,
+        album: searchQuery.album,
+        track: searchQuery.title,
+      });
+    }
+
+    const spotifyTags = await spotifyService.selectTagsFromResults(spotifyResults);
+    console.log('Selected:', spotifyTags);
+
+    console.log('-- Download cover image');
+    downloadedCover = await spotifyService.downloadCoverFromUrl(coverFile, spotifyTags.coverUrl);
+
+    const metadata = {
+      title: spotifyTags.title,
+      artist: spotifyTags.artist,
+      album: spotifyTags.album,
+      date: spotifyTags.releaseYear,
+      track: spotifyTags.trackNumber,
+    };
+
+    const trackPrefix = String(spotifyTags.trackNumber || 1).padStart(2, '0');
+    const safeOutputName = sanitizeFileName(`${trackPrefix} ${spotifyTags.artist} - ${spotifyTags.title}`) || 'export';
+
+    await mkdir(outputFolder, { recursive: true });
+
+    if (!videoOnly && rawAudioFile) {
+      console.log('-- Write tags to audio file (.m4a)');
+      const audioFileName = `${safeOutputName}.m4a`;
+      taggedAudioFile = path.join(cacheDir, audioFileName);
+      await writeTagsToAudioFile(rawAudioFile, downloadedCover, metadata, taggedAudioFile);
+
+      const audioDestination = path.join(outputFolder, audioFileName);
+      await copyFile(taggedAudioFile, audioDestination);
+      console.log(`Exported audio: ${audioDestination}`);
+    }
+
+    if (video && rawVideoFile) {
+      console.log('-- Write tags to video file (.mp4)');
+      const videoFileName = `${safeOutputName}.mp4`;
+      taggedVideoFile = path.join(cacheDir, videoFileName);
+      await writeTagsToVideoFile(rawVideoFile, downloadedCover, metadata, taggedVideoFile);
+
+      const videoDestination = path.join(outputFolder, videoFileName);
+      await copyFile(taggedVideoFile, videoDestination);
+      console.log(`Exported video: ${videoDestination}`);
+    }
+  } finally {
+    await safeRemove(rawVideoFile);
+    await safeRemove(rawAudioFile);
+    await safeRemove(taggedAudioFile);
+    await safeRemove(taggedVideoFile);
+    await safeRemove(downloadedCover);
   }
-
-  if (!artist) {
-    throw new Error('No artist found!');
-  }
-
-  if (!title) {
-    throw new Error('No title found!');
-  }
-
-  await spotifyService.init();
-
-  console.log('-- Get video info from Youtube');
-  const videoFile = await ytdlService.downloadFromVideoId(videoId, artist, title);
-  const audioFile = path.join(__dirname, `../.cache/${path.basename(videoFile, path.extname(videoFile))}.m4a`);
-  console.log('');
-
-  console.log('-- Extract audio from video');
-  await extractAudioFromVideo(videoFile, audioFileTmp);
-
-  console.log('-- Get tags from Spotify');
-  const spotifyResults = await spotifyService.searchForItem({ artist, album, track: title });
-  const spotifyTags = await spotifyService.selectTagsFromResults(spotifyResults);
-  console.log('Selected:', spotifyTags);
-
-  console.log('-- Download cover image');
-  await spotifyService.downloadCoverFromUrl(coverFile, spotifyTags.coverUrl);
-
-  console.log('-- Write tags to audio file');
-  const metadata = {
-    title: spotifyTags.title,
-    artist: spotifyTags.artist,
-    album: spotifyTags.album,
-    date: spotifyTags.releaseYear,
-    track: spotifyTags.trackNumber,
-    // genre: 'Test genre',
-  };
-  await writeTagsToAudioFile(audioFileTmp, coverFile, metadata, audioFile);
-
-  console.log('-- Mode to output folder');
-  // TODO
-  // fsPromises.copyFile(src, dest[, mode])
-  // rm(audioFileTmp);
 
   console.timeEnd('exec_time');
 };
 
-main();
-
-// https://www.youtube.com/watch?v=F_PdrnSzM5U
-// npm run start F_PdrnSzM5U
-// const outputFile = `${metadata.track.toString().padStart(2, '0')} ${metadata.title}`.slice(0, 36).trim().concat('.m4a');
+main().catch((err) => {
+  console.error(err.message || err);
+  process.exitCode = 1;
+});

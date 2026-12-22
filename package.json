@@ -6,17 +6,15 @@
   "scripts": {
     "start": "node ./src/index.js",
     "test": "echo \"Error: no test specified\" && exit 1",
-    "lint:fix": "npx @biomejs/biome lint --apply ."
+    "lint": "npx @biomejs/biome check .",
+    "lint:fix": "npx @biomejs/biome check --write ."
   },
   "dependencies": {
-    "cli-progress": "^3.12.0",
-    "prompts": "^2.4.2",
-    "ytdl-core": "^4.11.5"
+    "prompts": "^2.4.2"
   },
   "devDependencies": {
-    "@biomejs/biome": "latest",
-    "@types/cli-progress": "^3.11.2",
-    "@types/prompts": "^2.4.4"
+    "@biomejs/biome": "^2.6.11",
+    "@types/prompts": "^2.4.9"
   },
   "keywords": [],
   "author": "",

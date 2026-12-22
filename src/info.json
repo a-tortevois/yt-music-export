@@ -2,5 +2,8 @@
   "videoId": "",
   "artist": "",
   "title": "",
-  "album": ""
+  "album": "",
+  "output": "",
+  "video": false,
+  "videoOnly": false
 }

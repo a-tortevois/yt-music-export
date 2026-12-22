@@ -1,56 +1,71 @@
+## Prerequisites
+
+- [Node.js](https://nodejs.org/) >= 20
+- [`ffmpeg`](https://ffmpeg.org/) & `ffprobe` installed and available in `PATH`
+- [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) installed and available in `PATH`
+
 ## Spotify Secret
 
-Add the file `./src/services/spotify.secret.js` with:
+Add the file `./src/services/spotify.secret.js` (CommonJS):
 
+```js
+module.exports = {
+  clientId: '<YOUR_CLIENT_ID>',
+  clientSecret: '<YOUR_CLIENT_SECRET>',
+};
 ```
-export const clientId = '<YOUR_CLIENT_ID>';
-export const clientSecret = '<YOUR_CLIENT_SECRET>';
-```
-
-## ytdl-core bugfix
-
-```
-    error evalmachine.<anonymous>:426
-    Ama=function(a,b,c,d){var e=null;switch(b){case "JSON":try{var f=c.responseText}catch(h){throw d=Error("Error reading responseText"),d.params=a,oC(d),h;}a=c.getResponseHeader("Content-Type")||"";f&&0<=a.indexOf("json")&&(")]};Ila(ncode);
-
-                                                                                                                       ^^^^^^^^^^^^^^^^
-     SyntaxError: Invalid or unexpected token
-       at new Script (node:vm:100:7)
-        at Object.exports.decipherFormats (/root/site/api/node_modules/ytdl-core/lib/sig.js:116:51)
-       at runMicrotasks (<anonymous>)
-        at processTicksAndRejections (node:internal/process/task_queues:96:5)
-        at async Promise.all (index 0)
-         at async exports.getInfo (/root/site/api/node_modules/ytdl-core/lib/info.js:401:17)
-     error evalmachine.<anonymous>:426
-     Ama=function(a,b,c,d){var e=null;switch(b){case "JSON":try{var f=c.responseText}catch(h){throw d=Error("Error reading responseText"),d.params=a,oC(d),h;}a=c.getResponseHeader("Content-Type")||"";f&&0<=a.indexOf("json")&&(")]};Ila(ncode);
-
-                                                                                                                       ^^^^^^^^^^^^^^^^
-     SyntaxError: Invalid or unexpected token
-       at new Script (node:vm:100:7)
-        at Object.exports.decipherFormats (/root/site/api/node_modules/ytdl-core/lib/sig.js:116:51)
-        at runMicrotasks (<anonymous>)
-        at processTicksAndRejections (node:internal/process/task_queues:96:5)
-        at async Promise.all (index 0)
-       at async exports.getInfo (/root/site/api/node_modules/ytdl-core/lib/info.js:401:17)
-     error evalmachine.<anonymous>:426
-     Ama=function(a,b,c,d){var e=null;switch(b){case "JSON":try{var f=c.responseText}catch(h){throw d=Error("Error reading responseText"),d.params=a,oC(d),h;}a=c.getResponseHeader("Content-Type")||"";f&&0<=a.indexOf("json")&&(")]};Ila(ncode);
-```
-
-To solve the problem: updating the sig.js code by this Pr: https://github.com/khlevon/node-ytdl-core/blob/fix/youtube-issue-2/lib/sig.js
 
 ## Run
 
-Fill the file `./src/info.json`:
+### Option 1: CLI arguments
+
+With URL only (artist & title are auto-detected via YouTube oEmbed + `yt-dlp` metadata):
+
+```bash
+node ./src/index.js "https://www.youtube.com/watch?v=F_PdrnSzM5U"
+```
+
+Or with explicit metadata:
+
+```bash
+node ./src/index.js --url "https://www.youtube.com/watch?v=F_PdrnSzM5U" --artist "Artist" --title "Title"
+```
+
+Optional flags:
+
+- `--album "Album"`
+- `--output "D:\\Music"` (defaults to `info.json.output`, `OUTPUT_DIR` env var, or `D:\Downloads`)
+- `--video` (also downloads & exports the best-quality `.mp4` video alongside the `.m4a` audio; use `--no-video` to override `info.json`)
+- `--video-only` (downloads & exports only the tagged `.mp4` video without creating an `.m4a`)
+
+### Metadata Resolution Order
+
+Before querying Spotify, track metadata is merged in the following priority order (with `[WARN]` logs emitted whenever non-empty values differ across layers):
+
+1. Explicit user input (CLI flags > `./src/info.json`)
+2. Cleaned YouTube oEmbed (`title` & `author_name`)
+3. `yt-dlp` structured metadata (`.info.json`: `track`, `artist`, `album`)
+
+### Option 2: `./src/info.json`
+
+Fill `./src/info.json`:
+
 ```json
 {
   "videoId": "",
   "artist": "",
   "title": "",
-  "album": ""
+  "album": "",
+  "output": "",
+  "video": false,
+  "videoOnly": false
 }
 ```
 
-Run the following command:
+Then run:
+
+```bash
+npm start
 ```
-node ./src/index.js
-```
+
+Missing fields (`videoId`, `artist`, `title`) will be prompted interactively.
