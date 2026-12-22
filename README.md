@@ -41,23 +41,33 @@ node ./src/index.js --spotify-track-id "2FO5Lkf564sF2vUzUqgmnU"
 # or --spotifyTrackId=... / --spotify-url=... or positional Spotify track ID / URL / spotify:track:... URI
 ```
 
+Or starting from a Spotify playlist URL or URI (exports each track into a playlist subfolder; combine with `--auto` for unattended batch export):
+
+```bash
+node ./src/index.js --spotify-playlist-id "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M" --auto
+# or positional Spotify playlist URL / spotify:playlist:... URI
+```
+
 Or with explicit metadata:
 
 ```bash
 node ./src/index.js --youtube-video-id "F_PdrnSzM5U" --artist "Artist" --title "Title"
-# or --youtubeVideoId=... / --url "https://www.youtube.com/watch?v=F_PdrnSzM5U"
+# or --youtubeVideoId=... / --url="https://www.youtube.com/watch?v=F_PdrnSzM5U"
 ```
 
 Optional flags:
 
 - `--youtube-video-id` / `--youtubeVideoId` (YouTube video ID or URL; legacy `--videoId` / `--url` also supported)
 - `--spotify-track-id` / `--spotifyTrackId` (resolve track metadata & ISRC from Spotify track ID, URL, or URI, then search and pick a matching YouTube source; legacy `--spotify-url` / `--spotifyUrl` also supported)
+- `--spotify-playlist-id` / `--spotifyPlaylistId` (batch-export all tracks from a Spotify playlist ID, URL, or URI into a playlist subfolder)
 - `--provider "itunes"` (`itunes` by default, or `spotify`)
 - `--itunes-url "https://music.apple.com/fr/album/.../12345?i=67890"` (lookup tags directly from an Apple Music / iTunes song or album URL or numeric ID)
-- `--album "Album"`
+- `--artist "Artist"`, `--title "Title"`, `--album "Album"`
 - `--output "D:\\Music"` (defaults to `info.json.output`, `OUTPUT_DIR` env var, or `D:\Downloads`)
 - `--video` (also downloads & exports the best-quality `.mp4` video alongside the `.m4a` audio; use `--no-video` to override `info.json`)
-- `--video-only` (downloads & exports only the tagged `.mp4` video without creating an `.m4a`)
+- `--video-only` (downloads & exports only the tagged `.mp4` video without creating an `.m4a`; use `--no-video-only` to override `info.json`)
+- `--auto` (automatically pick the top-ranked YouTube source and metadata match without interactive prompts; use `--no-auto` to override `info.json`)
+- `-h` / `--help` (print CLI usage)
 
 ### Metadata Resolution & Duration Check (iTunes Match)
 
@@ -77,6 +87,7 @@ Fill `./src/info.json`:
 {
   "youtubeVideoId": "",
   "spotifyTrackId": "",
+  "spotifyPlaylistId": "",
   "artist": "",
   "title": "",
   "album": "",
@@ -84,7 +95,8 @@ Fill `./src/info.json`:
   "provider": "itunes",
   "itunesUrl": "",
   "video": false,
-  "videoOnly": false
+  "videoOnly": false,
+  "auto": false
 }
 ```
 

@@ -14,17 +14,38 @@ const coverFile = path.join(cacheDir, 'cover.jpg');
 const defaultOutputFolder = process.env.OUTPUT_DIR || 'D:\\Downloads';
 const SUPPORTED_PROVIDERS = new Set(['itunes', 'spotify']);
 
+const HELP_TEXT = `Usage: node ./src/index.js [source] [options]
+
+Sources (positional or flag):
+  [source]                        YouTube video ID/URL, Spotify track ID/URL/URI, or Spotify playlist URL/URI
+  --youtube-video-id, --url       YouTube video ID or URL
+  --spotify-track-id              Spotify track ID, URL, or URI
+  --spotify-playlist-id           Spotify playlist ID, URL, or URI
+
+Metadata & Output Options:
+  --provider <itunes|spotify>     Metadata provider (default: itunes)
+  --itunes-url <url|id>           Apple Music / iTunes song or album URL/ID
+  --artist <name>                 Override artist name
+  --title <name>                  Override track title
+  --album <name>                  Override album name
+  --output <dir>                  Output folder (default: OUTPUT_DIR env or D:\\Downloads)
+  --video / --no-video            Download & export tagged .mp4 alongside .m4a
+  --video-only / --no-video-only  Export only tagged .mp4 (skip .m4a)
+  --auto / --no-auto              Auto-select top-ranked YouTube source and metadata tags without prompts
+  -h, --help                      Show this help message
+`;
+
 /**
- * Parse CLI arguments (`--youtube-video-id`, `--youtubeVideoId`, `--spotify-track-id`, `--spotifyTrackId`, `--artist`, `--title`, `--album`, `--output`, `--provider`, `--itunes-url`, `--video`, `--video-only`).
- * Legacy aliases `--videoId`, `--url`, `--spotify-url`, `--spotifyUrl` are also supported.
- * Supports positional first arg as YouTube videoId/url or Spotify track ID/URL/URI for convenience.
+ * Parse CLI arguments.
  * @param {string[]} argv
- * @returns {{ youtubeVideoId: string, spotifyTrackId: string, artist: string, title: string, album: string, output: string, provider: string, itunesUrl: string, video: boolean | undefined, videoOnly: boolean | undefined }}
+ * @returns {{ help: boolean, youtubeVideoId: string, spotifyTrackId: string, spotifyPlaylistId: string, artist: string, title: string, album: string, output: string, provider: string, itunesUrl: string, video: boolean | undefined, videoOnly: boolean | undefined, auto: boolean | undefined }}
  */
 const parseCliArgs = (argv) => {
   const result = {
+    help: false,
     youtubeVideoId: '',
     spotifyTrackId: '',
+    spotifyPlaylistId: '',
     artist: '',
     title: '',
     album: '',
@@ -33,19 +54,37 @@ const parseCliArgs = (argv) => {
     itunesUrl: '',
     video: undefined,
     videoOnly: undefined,
+    auto: undefined,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (!arg.startsWith('--') && !result.youtubeVideoId && !result.spotifyTrackId) {
-      if (spotifyService.isSpotifyTrackInput(arg)) {
-        result.spotifyTrackId = arg;
-      } else {
-        result.youtubeVideoId = arg;
+    if (arg === '-h' || arg === '--help') {
+      result.help = true;
+      continue;
+    }
+
+    if (!arg.startsWith('-')) {
+      if (!result.youtubeVideoId && !result.spotifyTrackId && !result.spotifyPlaylistId) {
+        if (spotifyService.isSpotifyPlaylistInput(arg)) {
+          result.spotifyPlaylistId = arg;
+        } else if (spotifyService.isSpotifyTrackInput(arg)) {
+          result.spotifyTrackId = arg;
+        } else {
+          result.youtubeVideoId = arg;
+        }
       }
       continue;
     }
-    const [flag, inlineValue] = arg.split('=', 2);
+
+    if (!arg.startsWith('--')) {
+      console.warn(`[WARN] Unknown CLI flag "${arg}" ignored.`);
+      continue;
+    }
+
+    const eqIndex = arg.indexOf('=');
+    const flag = eqIndex === -1 ? arg : arg.slice(0, eqIndex);
+    const inlineValue = eqIndex === -1 ? undefined : arg.slice(eqIndex + 1);
     const key = flag.slice(2);
 
     if (key === 'video') {
@@ -60,19 +99,38 @@ const parseCliArgs = (argv) => {
       result.videoOnly = inlineValue === undefined ? true : inlineValue === 'true';
       continue;
     }
+    if (key === 'no-video-only' || key === 'no-videoOnly') {
+      result.videoOnly = false;
+      continue;
+    }
+    if (key === 'auto') {
+      result.auto = inlineValue === undefined ? true : inlineValue === 'true';
+      continue;
+    }
+    if (key === 'no-auto') {
+      result.auto = false;
+      continue;
+    }
 
-    const value = inlineValue !== undefined ? inlineValue : argv[i + 1];
-    if (inlineValue === undefined && value !== undefined && !value.startsWith('--')) {
+    const nextArg = argv[i + 1];
+    const hasNextValue = inlineValue === undefined && nextArg !== undefined && !nextArg.startsWith('-');
+    const value = inlineValue !== undefined ? inlineValue : hasNextValue ? nextArg : undefined;
+    if (hasNextValue) {
       i += 1;
     }
+
     if (key === 'youtube-video-id' || key === 'youtubeVideoId' || key === 'url' || key === 'videoId') {
       result.youtubeVideoId = value || '';
     } else if (key === 'spotify-track-id' || key === 'spotifyTrackId' || key === 'spotify-url' || key === 'spotifyUrl') {
       result.spotifyTrackId = value || '';
+    } else if (key === 'spotify-playlist-id' || key === 'spotifyPlaylistId') {
+      result.spotifyPlaylistId = value || '';
     } else if (key === 'itunes-url' || key === 'itunesUrl') {
       result.itunesUrl = value || '';
-    } else if (key in result) {
+    } else if (key === 'artist' || key === 'title' || key === 'album' || key === 'output' || key === 'provider') {
       result[key] = value || '';
+    } else {
+      console.warn(`[WARN] Unknown CLI flag "${flag}" ignored.`);
     }
   }
 
@@ -86,6 +144,23 @@ const parseCliArgs = (argv) => {
  */
 const resolveTrackInput = async () => {
   const cliArgs = parseCliArgs(process.argv.slice(2));
+  if (cliArgs.help) {
+    return {
+      help: true,
+      youtubeVideoId: '',
+      spotifyTrackId: '',
+      spotifyPlaylistId: '',
+      artist: '',
+      title: '',
+      album: '',
+      outputFolder: defaultOutputFolder,
+      provider: 'itunes',
+      itunesUrl: '',
+      video: false,
+      videoOnly: false,
+      auto: false,
+    };
+  }
 
   let infoJson = {};
   try {
@@ -94,11 +169,12 @@ const resolveTrackInput = async () => {
     infoJson = {};
   }
 
-  let youtubeVideoId = cliArgs.youtubeVideoId || infoJson.youtubeVideoId || infoJson.videoId || '';
+  let youtubeVideoId = String(cliArgs.youtubeVideoId || infoJson.youtubeVideoId || infoJson.videoId || '').trim();
   let spotifyTrackId = String(cliArgs.spotifyTrackId || infoJson.spotifyTrackId || infoJson.spotifyUrl || '').trim();
-  const artist = cliArgs.artist || infoJson.artist || '';
-  const title = cliArgs.title || infoJson.title || '';
-  const album = cliArgs.album || infoJson.album || '';
+  let spotifyPlaylistId = String(cliArgs.spotifyPlaylistId || infoJson.spotifyPlaylistId || '').trim();
+  const artist = String(cliArgs.artist || infoJson.artist || '').trim();
+  const title = String(cliArgs.title || infoJson.title || '').trim();
+  const album = String(cliArgs.album || infoJson.album || '').trim();
   const outputFolder = cliArgs.output || infoJson.output || defaultOutputFolder;
   const provider = String(cliArgs.provider || infoJson.provider || process.env.METADATA_PROVIDER || 'itunes')
     .trim()
@@ -109,15 +185,27 @@ const resolveTrackInput = async () => {
   const itunesUrl = String(cliArgs.itunesUrl || infoJson.itunesUrl || '').trim();
   const videoOnly = cliArgs.videoOnly ?? Boolean(infoJson.videoOnly);
   const video = videoOnly || (cliArgs.video ?? Boolean(infoJson.video));
+  const auto = cliArgs.auto ?? Boolean(infoJson.auto);
 
-  if (youtubeVideoId && !spotifyTrackId && spotifyService.isSpotifyTrackInput(youtubeVideoId)) {
-    spotifyTrackId = youtubeVideoId.trim();
+  if (youtubeVideoId && !spotifyPlaylistId && spotifyService.isSpotifyPlaylistInput(youtubeVideoId)) {
+    spotifyPlaylistId = youtubeVideoId;
+    youtubeVideoId = '';
+  } else if (youtubeVideoId && !spotifyTrackId && spotifyService.isSpotifyTrackInput(youtubeVideoId)) {
+    spotifyTrackId = youtubeVideoId;
     youtubeVideoId = '';
   }
 
-  if (!youtubeVideoId && !spotifyTrackId) {
+  if (spotifyTrackId && !spotifyPlaylistId && spotifyService.isSpotifyPlaylistInput(spotifyTrackId)) {
+    spotifyPlaylistId = spotifyTrackId;
+    spotifyTrackId = '';
+  }
+
+  if (!youtubeVideoId && !spotifyTrackId && !spotifyPlaylistId) {
+    if (auto) {
+      throw new Error('No YouTube videoId/URL or Spotify track/playlist ID/URL provided in --auto mode.');
+    }
     let cancelled = false;
-    const answers = await prompts([{ type: 'text', name: 'sourceInput', message: 'YouTube videoId/URL or Spotify track ID/URL:' }], {
+    const answers = await prompts([{ type: 'text', name: 'sourceInput', message: 'YouTube videoId/URL or Spotify track/playlist ID/URL:' }], {
       onCancel: () => {
         cancelled = true;
       },
@@ -126,28 +214,33 @@ const resolveTrackInput = async () => {
       throw new Error('Input cancelled by user.');
     }
     const rawSource = String(answers.sourceInput || '').trim();
-    if (spotifyService.isSpotifyTrackInput(rawSource)) {
+    if (spotifyService.isSpotifyPlaylistInput(rawSource)) {
+      spotifyPlaylistId = rawSource;
+    } else if (spotifyService.isSpotifyTrackInput(rawSource)) {
       spotifyTrackId = rawSource;
     } else {
       youtubeVideoId = rawSource;
     }
   }
 
-  if (!youtubeVideoId.trim() && !spotifyTrackId.trim()) {
-    throw new Error('No YouTube videoId/URL or Spotify track ID/URL provided!');
+  if (!youtubeVideoId && !spotifyTrackId && !spotifyPlaylistId) {
+    throw new Error('No YouTube videoId/URL or Spotify track/playlist ID/URL provided!');
   }
 
   return {
-    youtubeVideoId: youtubeVideoId.trim(),
-    spotifyTrackId: spotifyTrackId.trim(),
-    artist: artist.trim(),
-    title: title.trim(),
-    album: album.trim(),
+    help: false,
+    youtubeVideoId,
+    spotifyTrackId,
+    spotifyPlaylistId,
+    artist,
+    title,
+    album,
     outputFolder,
     provider,
     itunesUrl,
     video,
     videoOnly,
+    auto,
   };
 };
 
@@ -190,14 +283,25 @@ const promptTrackMetadata = async (initial, forceAll = false) => {
   };
 };
 
-const main = async () => {
-  console.time('exec_time');
-
-  const userInput = await resolveTrackInput();
-  const { spotifyTrackId, outputFolder, provider, itunesUrl, video, videoOnly } = userInput;
+/**
+ * Process and export a single track (download, metadata match, cover, tag, copy).
+ * @param {{
+ *   youtubeVideoId?: string,
+ *   spotifyTrackMeta?: any,
+ *   artist?: string,
+ *   title?: string,
+ *   album?: string,
+ *   outputFolder: string,
+ *   provider: 'itunes' | 'spotify',
+ *   itunesUrl?: string,
+ *   video: boolean,
+ *   videoOnly: boolean,
+ *   auto: boolean,
+ * }} options
+ */
+const processSingleTrack = async ({ youtubeVideoId = '', spotifyTrackMeta = null, artist = '', title = '', album = '', outputFolder, provider, itunesUrl = '', video, videoOnly, auto }) => {
   const metadataService = provider === 'spotify' ? spotifyService : itunesService;
   const providerLabel = provider === 'spotify' ? 'Spotify' : 'iTunes';
-  console.log(JSON.stringify(userInput, null, 2));
 
   let rawVideoFile = null;
   let rawAudioFile = null;
@@ -206,41 +310,26 @@ const main = async () => {
   let downloadedCover = null;
 
   try {
-    await metadataService.init();
+    let resolvedYoutubeVideoId = youtubeVideoId;
 
-    let resolvedYoutubeVideoId = userInput.youtubeVideoId;
-    let spotifyTrackMeta = null;
-
-    if (spotifyTrackId) {
-      console.log('-- Fetch Spotify track metadata');
-      spotifyTrackMeta = await spotifyService.getTrackByUrlOrId(spotifyTrackId);
-      console.log('Spotify track:', {
-        title: spotifyTrackMeta.title,
-        artists: spotifyTrackMeta.allArtists?.length ? spotifyTrackMeta.allArtists : [spotifyTrackMeta.artist],
-        album: spotifyTrackMeta.album,
-        duration: spotifyTrackMeta.duration,
-        isrc: spotifyTrackMeta.isrc || '(none)',
+    if (spotifyTrackMeta && !resolvedYoutubeVideoId) {
+      const ytCandidates = await ytdlService.searchYoutubeCandidates({
+        artist: artist || spotifyTrackMeta.artist,
+        title: title || spotifyTrackMeta.title,
+        allArtists: spotifyTrackMeta.allArtists,
+        isrc: spotifyTrackMeta.isrc,
+        durationMs: spotifyTrackMeta.durationMs,
       });
-
-      if (!resolvedYoutubeVideoId) {
-        const ytCandidates = await ytdlService.searchYoutubeCandidates({
-          artist: userInput.artist || spotifyTrackMeta.artist,
-          title: userInput.title || spotifyTrackMeta.title,
-          allArtists: spotifyTrackMeta.allArtists,
-          isrc: spotifyTrackMeta.isrc,
-          durationMs: spotifyTrackMeta.durationMs,
-        });
-        if (ytCandidates.length === 0) {
-          throw new Error(`No YouTube results found for Spotify track "${spotifyTrackMeta.artist} - ${spotifyTrackMeta.title}".`);
-        }
-        resolvedYoutubeVideoId = await ytdlService.selectYoutubeCandidate(ytCandidates);
+      if (ytCandidates.length === 0) {
+        throw new Error(`No YouTube results found for Spotify track "${spotifyTrackMeta.artist} - ${spotifyTrackMeta.title}".`);
       }
+      resolvedYoutubeVideoId = await ytdlService.selectYoutubeCandidate(ytCandidates, { auto });
     }
 
     console.log('-- Fetch YouTube oEmbed metadata');
     const oembedMetadata = await ytdlService.getOembedMetadata(resolvedYoutubeVideoId);
-    const tempArtist = userInput.artist || spotifyTrackMeta?.artist || oembedMetadata.artist || 'yt';
-    const tempTitle = userInput.title || spotifyTrackMeta?.title || oembedMetadata.title || 'media';
+    const tempArtist = artist || spotifyTrackMeta?.artist || oembedMetadata.artist || 'yt';
+    const tempTitle = title || spotifyTrackMeta?.title || oembedMetadata.title || 'media';
 
     let ytDlpMetadata = { artist: '', title: '', album: '', isArtTrack: false };
 
@@ -269,9 +358,9 @@ const main = async () => {
 
     const merged = ytdlService.mergeMetadata(
       {
-        artist: userInput.artist || spotifyTrackMeta?.artist || '',
-        title: userInput.title || spotifyTrackMeta?.title || '',
-        album: userInput.album || spotifyTrackMeta?.album || '',
+        artist: artist || spotifyTrackMeta?.artist || '',
+        title: title || spotifyTrackMeta?.title || '',
+        album: album || spotifyTrackMeta?.album || '',
       },
       oembedMetadata,
       ytDlpMetadata,
@@ -287,11 +376,13 @@ const main = async () => {
     if (provider === 'itunes' && itunesUrl) {
       console.log('-- Lookup tags from iTunes URL/ID');
       searchResults = await itunesService.lookupByUrlOrId(itunesUrl);
-    } else if (provider === 'spotify' && spotifyTrackMeta && spotifyTrackMeta.artist && spotifyTrackMeta.title) {
-      console.log('-- Using tags from Spotify track URL');
+    } else if (provider === 'spotify' && spotifyTrackMeta && spotifyTrackMeta.artist && spotifyTrackMeta.title && (spotifyTrackMeta.album || auto)) {
+      console.log('-- Using tags from Spotify track metadata');
       searchResults = [spotifyTrackMeta];
     } else {
-      searchQuery = await promptTrackMetadata(searchQuery);
+      if (!auto) {
+        searchQuery = await promptTrackMetadata(searchQuery);
+      }
 
       if (!searchQuery.artist || !searchQuery.title) {
         throw new Error(`Both artist and track title are required to search ${providerLabel}.`);
@@ -303,6 +394,10 @@ const main = async () => {
         album: searchQuery.album,
         track: searchQuery.title,
       });
+    }
+
+    if (auto && searchResults.length === 0) {
+      throw new Error(`No tracks found on ${providerLabel} for "${searchQuery.artist} - ${searchQuery.title}".`);
     }
 
     while (searchResults.length === 0) {
@@ -354,7 +449,7 @@ const main = async () => {
       });
     }
 
-    const selectedTags = await metadataService.selectTagsFromResults(searchResults, { audioDurationSec });
+    const selectedTags = await metadataService.selectTagsFromResults(searchResults, { audioDurationSec, auto });
     console.log('Selected:', selectedTags);
 
     console.log('-- Download cover image');
@@ -407,11 +502,103 @@ const main = async () => {
     await safeRemove(taggedVideoFile);
     await safeRemove(downloadedCover);
   }
+};
+
+const main = async () => {
+  console.time('exec_time');
+
+  const userInput = await resolveTrackInput();
+  if (userInput.help) {
+    console.log(HELP_TEXT);
+    return;
+  }
+
+  const { youtubeVideoId, spotifyTrackId, spotifyPlaylistId, artist, title, album, outputFolder, provider, itunesUrl, video, videoOnly, auto } = userInput;
+  const metadataService = provider === 'spotify' ? spotifyService : itunesService;
+  console.log(JSON.stringify(userInput, null, 2));
+
+  await metadataService.init();
+
+  if (spotifyPlaylistId) {
+    console.log('-- Fetch Spotify playlist metadata');
+    const playlist = await spotifyService.getPlaylistByUrlOrId(spotifyPlaylistId);
+    console.log(`Spotify playlist: "${playlist.name}" by ${playlist.owner || 'Unknown'} (${playlist.tracks.length} tracks)`);
+
+    const playlistFolderName = sanitizeFileName(playlist.name) || 'spotify-playlist';
+    const playlistOutputFolder = path.join(outputFolder, playlistFolderName);
+    let succeeded = 0;
+    const failures = [];
+
+    for (let i = 0; i < playlist.tracks.length; i += 1) {
+      const track = playlist.tracks[i];
+      console.log(`\n=== [${i + 1}/${playlist.tracks.length}] ${track.artist} - ${track.title} ===`);
+      try {
+        await processSingleTrack({
+          spotifyTrackMeta: track,
+          outputFolder: playlistOutputFolder,
+          provider,
+          video,
+          videoOnly,
+          auto,
+        });
+        succeeded += 1;
+      } catch (err) {
+        const message = err?.message || String(err);
+        console.error(`[ERROR] Track ${i + 1}/${playlist.tracks.length} failed (${track.artist} - ${track.title}): ${message}`);
+        failures.push({ index: i + 1, track: `${track.artist} - ${track.title}`, error: message });
+      }
+    }
+
+    console.log(`\n=== Playlist export complete: ${succeeded}/${playlist.tracks.length} succeeded, ${failures.length} failed ===`);
+    if (failures.length > 0) {
+      for (const failure of failures) {
+        console.error(`  - #${failure.index} ${failure.track}: ${failure.error}`);
+      }
+      if (succeeded === 0) {
+        process.exitCode = 1;
+      }
+    }
+    console.timeEnd('exec_time');
+    return;
+  }
+
+  let spotifyTrackMeta = null;
+  if (spotifyTrackId) {
+    console.log('-- Fetch Spotify track metadata');
+    spotifyTrackMeta = await spotifyService.getTrackByUrlOrId(spotifyTrackId);
+    console.log('Spotify track:', {
+      title: spotifyTrackMeta.title,
+      artists: spotifyTrackMeta.allArtists?.length ? spotifyTrackMeta.allArtists : [spotifyTrackMeta.artist],
+      album: spotifyTrackMeta.album,
+      duration: spotifyTrackMeta.duration,
+      isrc: spotifyTrackMeta.isrc || '(none)',
+    });
+  }
+
+  await processSingleTrack({
+    youtubeVideoId,
+    spotifyTrackMeta,
+    artist,
+    title,
+    album,
+    outputFolder,
+    provider,
+    itunesUrl,
+    video,
+    videoOnly,
+    auto,
+  });
 
   console.timeEnd('exec_time');
 };
 
-main().catch((err) => {
-  console.error(err.message || err);
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  main().catch((err) => {
+    console.error(err.message || err);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = {
+  parseCliArgs,
+};

@@ -11,11 +11,11 @@ try {
 }
 const { clientId, clientSecret } = spotifySecret;
 const { isFileExists, writeFile } = require('../helpers/fsHelper');
+const { DEFAULT_FETCH_TIMEOUT_MS, downloadCoverFromUrl: downloadCoverBuffer, getDurationDelta: computeDurationDelta, msToReadableString: formatMsToReadable } = require('../helpers/mediaHelper');
 
 const spotifyCacheFile = path.join(__dirname, '../../.cache/spotify.json');
 const spotifyResultsFile = path.join(__dirname, '../../.cache/spotifyResults.json');
 const spotifyApiBaseUrl = 'https://api.spotify.com/v1';
-const DURATION_WARN_THRESHOLD_SEC = 2.5;
 
 /**
  * @typedef {object} SpotifyTags
@@ -97,6 +97,7 @@ class SpotifyService {
         Accept: 'application/json',
       },
       body: 'grant_type=client_credentials',
+      signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS),
     });
 
     if (!response.ok) {
@@ -117,10 +118,7 @@ class SpotifyService {
    * @returns {string}
    */
   msToReadableString(ms) {
-    const totalSeconds = Math.floor(Math.max(0, ms) / 1000);
-    const minutes = Math.floor(totalSeconds / 60);
-    const seconds = totalSeconds % 60;
-    return `${minutes}:${String(seconds).padStart(2, '0')}`;
+    return formatMsToReadable(ms);
   }
 
   /**
@@ -334,7 +332,7 @@ class SpotifyService {
    */
   async fetchTrackOembedFallback(canonicalUrl) {
     const oembedUrl = `https://open.spotify.com/oembed?url=${encodeURIComponent(canonicalUrl)}`;
-    const response = await fetch(oembedUrl, { method: 'GET', headers: { Accept: 'application/json' } });
+    const response = await fetch(oembedUrl, { method: 'GET', headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS) });
     if (!response.ok) {
       throw new Error(`Spotify oEmbed lookup failed (${response.status} ${response.statusText}) and no Spotify API credentials are configured in src/services/spotify.secret.js`);
     }
@@ -382,6 +380,7 @@ class SpotifyService {
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
+      signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS),
     });
 
     if (!response.ok) {
@@ -411,6 +410,7 @@ class SpotifyService {
       headers: {
         Accept: 'text/html',
       },
+      signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS),
     });
     if (!response.ok) {
       throw new Error(`Spotify playlist embed lookup failed (${response.status} ${response.statusText}) for playlist ${playlistId}`);
@@ -499,6 +499,7 @@ class SpotifyService {
     const initialResponse = await fetch(`${spotifyApiBaseUrl}/playlists/${playlistId}?market=${encodeURIComponent(market)}`, {
       method: 'GET',
       headers,
+      signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS),
     });
 
     if (!initialResponse.ok) {
@@ -528,7 +529,7 @@ class SpotifyService {
         break;
       }
 
-      const nextResponse = await fetch(page.next, { method: 'GET', headers });
+      const nextResponse = await fetch(page.next, { method: 'GET', headers, signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS) });
       if (!nextResponse.ok) {
         const errorBody = await nextResponse.text();
         throw new Error(`Unable to fetch next page of Spotify playlist ${playlistId} (${nextResponse.status} ${nextResponse.statusText}): ${errorBody}`);
@@ -549,6 +550,9 @@ class SpotifyService {
    * @returns {Promise<void>}
    */
   async init() {
+    if (!clientId || !clientSecret) {
+      return;
+    }
     const isSpotifyCacheFileExists = await isFileExists(spotifyCacheFile);
     if (isSpotifyCacheFileExists) {
       try {
@@ -585,13 +589,14 @@ class SpotifyService {
       throw new Error('At least one of track, artist, or album is required to search Spotify.');
     }
 
+    const market = (process.env.SPOTIFY_MARKET || process.env.ITUNES_COUNTRY || 'FR').trim().toUpperCase();
     const searchParams = new URLSearchParams({
       q: queryParts.join(' '),
       type: 'track',
-      market: 'FR',
+      market,
       limit: '25',
     });
-    console.log('SpotifyService:searchForItem:', { query: queryParts.join(' ') });
+    console.log('SpotifyService:searchForItem:', { query: queryParts.join(' '), market });
 
     const accessToken = await this.getAccessToken();
     const response = await fetch(`${spotifyApiBaseUrl}/search?${searchParams.toString()}`, {
@@ -601,6 +606,7 @@ class SpotifyService {
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
+      signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS),
     });
 
     if (!response.ok) {
@@ -621,17 +627,7 @@ class SpotifyService {
    * @returns {{ deltaSec: number | null, isMismatch: boolean, label: string }}
    */
   getDurationDelta(audioDurationSec, trackDurationMs) {
-    if (!Number.isFinite(audioDurationSec) || audioDurationSec <= 0 || !Number.isFinite(trackDurationMs) || trackDurationMs <= 0) {
-      return { deltaSec: null, isMismatch: false, label: '' };
-    }
-    const deltaSec = audioDurationSec - trackDurationMs / 1000;
-    const sign = deltaSec >= 0 ? '+' : '';
-    const isMismatch = Math.abs(deltaSec) > DURATION_WARN_THRESHOLD_SEC;
-    return {
-      deltaSec,
-      isMismatch,
-      label: `Δ ${sign}${deltaSec.toFixed(1)}s${isMismatch ? ' [!]' : ''}`,
-    };
+    return computeDurationDelta(audioDurationSec, trackDurationMs);
   }
 
   /**
@@ -704,19 +700,7 @@ class SpotifyService {
    * @returns {Promise<string | null>}
    */
   async downloadCoverFromUrl(coverFile, coverUrl) {
-    if (!coverUrl) {
-      return null;
-    }
-
-    const response = await fetch(coverUrl);
-    if (!response.ok) {
-      throw new Error(`Failed to download cover image (${response.status} ${response.statusText})`);
-    }
-
-    const buffer = Buffer.from(await response.arrayBuffer());
-    await writeFile(coverFile, buffer);
-    console.log('Cover image downloaded successfully');
-    return coverFile;
+    return downloadCoverBuffer(coverFile, coverUrl);
   }
 }
 

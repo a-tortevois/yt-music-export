@@ -2,21 +2,7 @@ const fs = require('node:fs');
 const { access, mkdir, rm, stat, writeFile } = require('node:fs/promises');
 const path = require('node:path');
 
-/**
- * @param {string} targetPath
- * @returns {Promise<boolean>}
- */
-const isDirectory = async (targetPath) => {
-  try {
-    const stats = await stat(targetPath);
-    return stats.isDirectory();
-  } catch (err) {
-    if (err.code !== 'ENOENT') {
-      console.error(err);
-    }
-    return false;
-  }
-};
+const WINDOWS_RESERVED_NAMES = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 
 /**
  * @param {string} targetPath
@@ -65,17 +51,22 @@ const safeRemove = async (filePath) => {
  * @returns {string}
  */
 const sanitizeFileName = (name) => {
-  return Array.from(String(name))
+  const cleaned = Array.from(String(name ?? ''))
     .filter((char) => char.charCodeAt(0) >= 32)
     .join('')
     .replace(/[<>:"/\\|?*]/g, '_')
     .replace(/\s+/g, ' ')
     .replace(/[. ]+$/, '')
     .trim();
+
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return '';
+  }
+
+  return WINDOWS_RESERVED_NAMES.test(cleaned) ? `_${cleaned}` : cleaned;
 };
 
 module.exports = {
-  isDirectory,
   isFileExists,
   safeRemove,
   sanitizeFileName,

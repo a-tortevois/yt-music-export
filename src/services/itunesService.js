@@ -1,13 +1,12 @@
-const https = require('node:https');
 const path = require('node:path');
 
 const prompts = require('prompts');
 
 const { writeFile } = require('../helpers/fsHelper');
+const { DEFAULT_FETCH_TIMEOUT_MS, downloadCoverFromUrl: downloadCoverBuffer, getDurationDelta: computeDurationDelta, msToReadableString: formatMsToReadable } = require('../helpers/mediaHelper');
 
 const itunesResultsFile = path.join(__dirname, '../../.cache/itunesResults.json');
 const itunesApiBaseUrl = 'https://itunes.apple.com';
-const DURATION_WARN_THRESHOLD_SEC = 2.5;
 
 /**
  * @typedef {object} ItunesTags
@@ -65,10 +64,7 @@ class ItunesService {
    * @returns {string}
    */
   msToReadableString(ms) {
-    const totalSeconds = Math.floor(Math.max(0, ms) / 1000);
-    const minutes = Math.floor(totalSeconds / 60);
-    const seconds = totalSeconds % 60;
-    return `${minutes}:${String(seconds).padStart(2, '0')}`;
+    return formatMsToReadable(ms);
   }
 
   /**
@@ -91,17 +87,7 @@ class ItunesService {
    * @returns {{ deltaSec: number | null, isMismatch: boolean, label: string }}
    */
   getDurationDelta(audioDurationSec, trackDurationMs) {
-    if (!Number.isFinite(audioDurationSec) || audioDurationSec <= 0 || !Number.isFinite(trackDurationMs) || trackDurationMs <= 0) {
-      return { deltaSec: null, isMismatch: false, label: '' };
-    }
-    const deltaSec = audioDurationSec - trackDurationMs / 1000;
-    const sign = deltaSec >= 0 ? '+' : '';
-    const isMismatch = Math.abs(deltaSec) > DURATION_WARN_THRESHOLD_SEC;
-    return {
-      deltaSec,
-      isMismatch,
-      label: `Δ ${sign}${deltaSec.toFixed(1)}s${isMismatch ? ' [!]' : ''}`,
-    };
+    return computeDurationDelta(audioDurationSec, trackDurationMs);
   }
 
   /**
@@ -153,6 +139,7 @@ class ItunesService {
       headers: {
         Accept: 'application/json',
       },
+      signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS),
     });
 
     if (response.status === 403 || response.status === 429) {
@@ -269,6 +256,7 @@ class ItunesService {
       headers: {
         Accept: 'application/json',
       },
+      signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS),
     });
 
     if (response.status === 403 || response.status === 429) {
@@ -432,69 +420,12 @@ class ItunesService {
   }
 
   /**
-   * Fetch binary buffer over HTTPS, falling back to IPv4 if default dual-stack fails (e.g. broken IPv6 route to mzstatic CDN).
-   * @private
-   * @param {string} targetUrl
-   * @param {number} [redirectsRemaining]
-   * @returns {Promise<Buffer>}
-   */
-  fetchBufferHttps(targetUrl, redirectsRemaining = 3) {
-    const requestWithFamily = (family) =>
-      new Promise((resolve, reject) => {
-        const req = https.get(targetUrl, family ? { family } : {}, (res) => {
-          if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirectsRemaining > 0) {
-            res.resume();
-            resolve(this.fetchBufferHttps(res.headers.location, redirectsRemaining - 1));
-            return;
-          }
-          if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
-            res.resume();
-            reject(new Error(`Failed to download cover image (${res.statusCode} ${res.statusMessage || ''})`));
-            return;
-          }
-          const chunks = [];
-          res.on('data', (chunk) => chunks.push(chunk));
-          res.on('end', () => resolve(Buffer.concat(chunks)));
-        });
-        req.on('error', reject);
-      });
-
-    return requestWithFamily(undefined).catch((err) => {
-      if (err?.code === 'ECONNRESET' || err?.code === 'ETIMEDOUT' || err?.code === 'ENETUNREACH' || err?.code === 'EHOSTUNREACH') {
-        return requestWithFamily(4);
-      }
-      throw err;
-    });
-  }
-
-  /**
    * @param {string} coverFile
    * @param {string | null} coverUrl
    * @returns {Promise<string | null>}
    */
   async downloadCoverFromUrl(coverFile, coverUrl) {
-    if (!coverUrl) {
-      return null;
-    }
-
-    let buffer;
-    try {
-      const response = await fetch(coverUrl);
-      if (!response.ok) {
-        throw new Error(`Failed to download cover image (${response.status} ${response.statusText})`);
-      }
-      buffer = Buffer.from(await response.arrayBuffer());
-    } catch (err) {
-      if (err?.name === 'TypeError' && /^https:/i.test(coverUrl)) {
-        buffer = await this.fetchBufferHttps(coverUrl);
-      } else {
-        throw err;
-      }
-    }
-
-    await writeFile(coverFile, buffer);
-    console.log('Cover image downloaded successfully');
-    return coverFile;
+    return downloadCoverBuffer(coverFile, coverUrl);
   }
 }
 

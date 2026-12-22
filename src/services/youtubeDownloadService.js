@@ -5,6 +5,7 @@ const prompts = require('prompts');
 
 const { extractAudioFromVideo } = require('../helpers/ffmpegHelper');
 const { isFileExists, safeRemove, sanitizeFileName } = require('../helpers/fsHelper');
+const { DEFAULT_FETCH_TIMEOUT_MS } = require('../helpers/mediaHelper');
 const { execCommand } = require('../helpers/processHelper');
 const { createProgressBar } = require('../helpers/progressHelper');
 
@@ -122,14 +123,35 @@ class YoutubeDownloadService {
     const searchTasks = [];
     if (cleanIsrc) {
       console.log(`-- Searching YouTube by ISRC (${cleanIsrc})`);
-      searchTasks.push(this.runYoutubeSearch(`ytsearch3:${cleanIsrc}`).catch(() => []));
+      searchTasks.push(
+        this.runYoutubeSearch(`ytsearch3:${cleanIsrc}`).then(
+          (items) => ({ ok: true, items }),
+          (err) => ({ ok: false, err }),
+        ),
+      );
     }
     if (textQuery) {
       console.log(`-- Searching YouTube by metadata (${textQuery})`);
-      searchTasks.push(this.runYoutubeSearch(`ytsearch6:${textQuery}`).catch(() => []));
+      searchTasks.push(
+        this.runYoutubeSearch(`ytsearch6:${textQuery}`).then(
+          (items) => ({ ok: true, items }),
+          (err) => ({ ok: false, err }),
+        ),
+      );
     }
 
-    const batches = await Promise.all(searchTasks);
+    const settled = await Promise.all(searchTasks);
+    const allFailed = settled.length > 0 && settled.every((r) => !r.ok);
+    if (allFailed) {
+      throw settled[0].err;
+    }
+
+    const batches = settled.filter((r) => r.ok).map((r) => r.items);
+    for (const r of settled) {
+      if (!r.ok) {
+        console.warn(`[WARN] Partial YouTube search failed: ${r.err?.message || r.err}`);
+      }
+    }
     const deduped = new Map();
     for (const batch of batches) {
       for (const item of batch) {
@@ -340,7 +362,7 @@ class YoutubeDownloadService {
     const videoUrl = this.normalizeVideoUrl(videoIdOrUrl);
     const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(videoUrl)}&format=json`;
 
-    const response = await fetch(oembedUrl, { method: 'GET' });
+    const response = await fetch(oembedUrl, { method: 'GET', signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS) });
     if (response.status === 404 || response.status === 400) {
       throw new Error(`YouTube video not found or invalid URL (${response.status}): ${videoUrl}`);
     }
@@ -630,7 +652,17 @@ class YoutubeDownloadService {
     const outputTemplate = path.join(cacheDir, `${videoPrefix}%(ext)s`);
     const expectedVideoFile = path.join(cacheDir, `${videoPrefix}mp4`);
 
-    const args = ['--no-playlist', '--write-info-json', '-f', 'bestvideo+bestaudio/best', '--merge-output-format', 'mp4', '-o', outputTemplate, videoUrl];
+    const args = [
+      '--no-playlist',
+      '--write-info-json',
+      '-f',
+      'bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best',
+      '--merge-output-format',
+      'mp4',
+      '-o',
+      outputTemplate,
+      videoUrl,
+    ];
 
     console.log(`-- Downloading best quality video from YouTube via yt-dlp (${videoUrl})`);
     await this.runYtDlp(args);
