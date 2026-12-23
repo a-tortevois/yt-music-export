@@ -1,8 +1,11 @@
 const { SEARCH_LIMIT, rankByDuration } = require('../helpers/mediaHelper');
-const { createNetworkError, fetchWithTimeout, urlHasHostname } = require('../helpers/networkHelper');
+const { createNetworkError, fetchWithRetry, urlHasHostname } = require('../helpers/networkHelper');
 const { APPLE_HOSTNAME, APPLE_ID, ARTWORK_SIZE_SUFFIX, NUMERIC_ID, RELEASE_TYPE_SUFFIX, SLUG_SEPARATOR, STOREFRONT_CODE } = require('../helpers/patterns');
+const { toPositiveNumber } = require('../helpers/textHelper');
 
 const itunesApiBaseUrl = 'https://itunes.apple.com';
+/** iTunes answers 403 as well as 429 when it is called too often. */
+const RATE_LIMIT_STATUSES = [403, 429];
 
 /**
  * Resolve a storefront code: explicit value, else `ITUNES_COUNTRY`, else FR.
@@ -13,7 +16,6 @@ const getStorefront = (country) => (country || process.env.ITUNES_COUNTRY || 'FR
 
 /**
  * @typedef {import('../models/types').TrackMetadata} TrackMetadata
- * @typedef {import('../models/types').DurationComparison} DurationComparison
  */
 
 /**
@@ -65,13 +67,6 @@ class ItunesService {
    */
   cleanItunesItem(item, storefront = '') {
     const releaseDate = String(item.releaseDate || '');
-    const parsedYear = Number(releaseDate.split('-')[0]);
-    const rawDurationMs = Number(item.trackTimeMillis);
-    const durationMs = Number.isFinite(rawDurationMs) && rawDurationMs > 0 ? rawDurationMs : undefined;
-    const rawTrackNumber = Number(item.trackNumber);
-    const rawTrackCount = Number(item.trackCount);
-    const rawDiscNumber = Number(item.discNumber);
-    const rawDiscCount = Number(item.discCount);
 
     const artist = String(item.artistName || item.collectionArtistName || '').trim();
     // Apple only sends `collectionArtistName` when it differs from `artistName`.
@@ -85,12 +80,12 @@ class ItunesService {
       artist,
       albumArtist,
       album,
-      releaseYear: Number.isFinite(parsedYear) && parsedYear > 0 ? parsedYear : undefined,
-      trackNumber: Number.isFinite(rawTrackNumber) && rawTrackNumber > 0 ? rawTrackNumber : undefined,
-      trackCount: Number.isFinite(rawTrackCount) && rawTrackCount > 0 ? rawTrackCount : undefined,
-      discNumber: Number.isFinite(rawDiscNumber) && rawDiscNumber > 0 ? rawDiscNumber : undefined,
-      discCount: Number.isFinite(rawDiscCount) && rawDiscCount > 0 ? rawDiscCount : undefined,
-      durationMs,
+      releaseYear: toPositiveNumber(releaseDate.split('-')[0]),
+      trackNumber: toPositiveNumber(item.trackNumber),
+      trackCount: toPositiveNumber(item.trackCount),
+      discNumber: toPositiveNumber(item.discNumber),
+      discCount: toPositiveNumber(item.discCount),
+      durationMs: toPositiveNumber(item.trackTimeMillis),
       coverUrl: this.upgradeArtworkUrl(item.artworkUrl100 || item.artworkUrl60 || item.artworkUrl30),
       genre,
       source: 'itunes',
@@ -108,12 +103,11 @@ class ItunesService {
    * @returns {Promise<*>}
    */
   async fetchItunesJson(url, contextLabel) {
-    const response = await fetchWithTimeout(url, { method: 'GET', headers: { Accept: 'application/json' } }, `Network error while contacting iTunes (${contextLabel})`);
+    const response = await fetchWithRetry(url, { method: 'GET', headers: { Accept: 'application/json' } }, `Network error while contacting iTunes (${contextLabel})`, RATE_LIMIT_STATUSES);
 
-    if (response.status === 403 || response.status === 429) {
+    if (RATE_LIMIT_STATUSES.includes(response.status)) {
       throw createNetworkError(`iTunes API rate limit reached (${response.status} ${response.statusText}). Please wait a moment and retry.`, {
         status: response.status,
-        isRateLimit: true,
       });
     }
     if (!response.ok) {
@@ -313,16 +307,17 @@ class ItunesService {
   }
 
   /**
-   * Rank iTunes candidates against an optional reference duration (in ms), preserving relevance order within buckets.
+   * Rank iTunes candidates against an optional reference duration (in ms) and track (see `rankByDuration`).
    * `preference` keeps an album on one edition: within a duration bucket, the already-chosen collection
    * comes first, then collections named like the source album.
    * @param {TrackMetadata[]} results
    * @param {number | null | undefined} referenceDurationMs
    * @param {string} [referenceLabel]
    * @param {{ collectionId?: string, albumName?: string } | null} [preference]
-   * @returns {Array<{ result: TrackMetadata, originalIndex: number, delta: DurationComparison, bucket: number }>}
+   * @param {import('../helpers/matchHelper').MatchReference | null} [reference]
+   * @returns {ReturnType<typeof rankByDuration>}
    */
-  rankCandidates(results, referenceDurationMs = null, referenceLabel = 'source', preference = null) {
+  rankCandidates(results, referenceDurationMs = null, referenceLabel = 'source', preference = null, reference = null) {
     const albumKey = (name) =>
       String(name || '')
         .replace(RELEASE_TYPE_SUFFIX, '')
@@ -335,11 +330,10 @@ class ItunesService {
       return preference?.albumName && albumKey(result.album) === albumKey(preference.albumName) ? 1 : 2;
     };
 
-    return rankByDuration(results, referenceDurationMs, referenceLabel, (a, b) => editionRank(a) - editionRank(b));
+    return rankByDuration(results, referenceDurationMs, referenceLabel, { reference, tieBreak: (a, b) => editionRank(a) - editionRank(b) });
   }
 }
 
 module.exports = {
-  ItunesService,
   itunesService: ItunesService.getInstance(),
 };

@@ -3,6 +3,8 @@ const { readInputFile } = require('./cli/inputFile');
 const { createCliPromptAdapter } = require('./cli/prompts');
 const { runFileBatch } = require('./core/batch/fileBatch');
 const { runPipeline } = require('./core/pipeline');
+const { defaultCacheRoot, removeStaleWorkspaces } = require('./helpers/fsHelper');
+const { formatMatchScore } = require('./helpers/matchHelper');
 const { msToReadableString, secToReadableString } = require('./helpers/mediaHelper');
 const { WARN_PREFIX } = require('./helpers/patterns');
 
@@ -35,7 +37,7 @@ const printBatchReport = (report) => {
   for (const track of report.tracks) {
     const label = track.selectedMetadata?.title ? `${track.selectedMetadata.artist || 'Unknown'} - ${track.selectedMetadata.title}` : track.input.trackId || track.input.resourceId || track.input.raw;
     const lineRef = track.input.line ? ` (line ${track.input.line})` : '';
-    const itunesState = track.itunesMatched ? `iTunes#${track.selectedMetadata?.sourceId || 'matched'}` : 'no iTunes match';
+    const itunesState = track.itunesMatched ? `iTunes#${track.selectedMetadata?.sourceId || 'matched'} (match ${formatMatchScore(track.matchScore)})` : 'no iTunes match';
     const preDelta = track.selectedVideo?.preDownloadDelta;
     const videoState = track.selectedVideo ? `YT:${track.selectedVideo.id}${preDelta ? ` (${preDelta.displayText})` : ''}` : 'no video';
     const audioStrategy = track.audio?.main ? ` | Audio: ${track.audio.sourceCodec}->${track.audio.main.outputCodec} (${track.audio.main.strategy}${track.producedFiles.compactAudioFile ? '+320k' : ''})` : '';
@@ -95,12 +97,15 @@ const main = async () => {
   const request = resolved.request;
   console.log('Normalized request:', JSON.stringify(request, null, 2));
 
+  await removeStaleWorkspaces(defaultCacheRoot);
+
   const promptAdapter = request.options.auto ? undefined : createCliPromptAdapter();
   const report = request.file ? await runFileBatch({ ...request, ...(await readInputFile(request.file)) }, { promptAdapter }) : await runPipeline(request, { promptAdapter });
 
   printBatchReport(report);
 
-  if (report.summary.failed.length > 0 && report.summary.succeeded.length === 0 && report.summary.partial.length === 0) {
+  const nothingExported = report.summary.failed.length > 0 && report.summary.succeeded.length === 0 && report.summary.partial.length === 0;
+  if (report.cancelled || nothingExported) {
     process.exitCode = 1;
   }
 
@@ -113,8 +118,3 @@ if (require.main === module) {
     process.exitCode = 1;
   });
 }
-
-module.exports = {
-  main,
-  printBatchReport,
-};

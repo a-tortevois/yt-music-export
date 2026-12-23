@@ -144,7 +144,6 @@ describe('core/pipeline YouTube Spotify-ISRC fallback & batch resilience', () =>
           canonicalUrl: 'https://open.spotify.com/playlist/3oFFKzH5Ce19VzgU3SlEQW',
           source: 'api',
           fallbackReason: '',
-          skippedCount: 1,
           unavailableTracks: [{ index: 1, title: 'Removed Track', reason: 'non_track_or_removed' }],
           tracks: [{ title: 'Failing Track', artist: 'Artist A', durationMs: 180_000, source: 'spotify', sourceId: 'sp1' }],
         };

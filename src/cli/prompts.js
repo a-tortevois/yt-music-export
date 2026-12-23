@@ -1,6 +1,12 @@
 const prompts = require('prompts');
 
+const { formatMatchScore } = require('../helpers/matchHelper');
 const { msToReadableString, secToReadableString } = require('../helpers/mediaHelper');
+const { PromptCancelledError } = require('../models/errors');
+
+/** Columns used by the `prompts` cursor before each choice. */
+const CHOICE_INDENT = 5;
+const MIN_CHOICE_TEXT = 10;
 
 /**
  * Ask a single prompts question and throw a clean cancellation error on Ctrl+C/Esc.
@@ -17,9 +23,24 @@ const askOne = async (question, cancelMessage) => {
     },
   });
   if (cancelled) {
-    throw new Error(cancelMessage);
+    throw new PromptCancelledError(cancelMessage);
   }
   return answers[question.name];
+};
+
+/**
+ * End a choice with its duration, delta and match estimate. On a narrow terminal the text before them is
+ * shortened, so they stay visible.
+ * @param {string} text
+ * @param {string} duration
+ * @param {string} deltaText
+ * @param {number | null | undefined} matchScore
+ * @returns {string}
+ */
+const formatChoiceLine = (text, duration, deltaText, matchScore) => {
+  const ending = ` - ${duration}${deltaText ? ` (${deltaText})` : ''} - ${formatMatchScore(matchScore)}`;
+  const available = Math.max(MIN_CHOICE_TEXT, (process.stdout.columns || Number.POSITIVE_INFINITY) - CHOICE_INDENT - ending.length);
+  return `${text.length > available ? `${text.slice(0, available - 1)}…` : text}${ending}`;
 };
 
 /**
@@ -27,10 +48,10 @@ const askOne = async (question, cancelMessage) => {
  * @param {import('../models/types').TrackMetadata} result
  * @param {import('../models/types').DurationComparison} delta
  * @param {number} index
+ * @param {number | null} [matchScore]
  * @returns {string}
  */
-const formatMetadataCandidateTitle = (result, delta, index) => {
-  const durationStr = msToReadableString(result.durationMs);
+const formatMetadataCandidateTitle = (result, delta, index, matchScore = null) => {
   const trackInfo = result.trackNumber !== undefined ? (result.trackCount !== undefined ? `#${result.trackNumber}/${result.trackCount}` : `#${result.trackNumber}`) : '';
   const parts = [
     `#${String(index + 1).padStart(2, '0')}: ${result.title || 'Unknown Title'}`,
@@ -39,23 +60,21 @@ const formatMetadataCandidateTitle = (result, delta, index) => {
     result.releaseYear ?? 'N/A',
     trackInfo,
     result.genre || '',
-    `${durationStr} (${delta.displayText})`,
   ].filter(Boolean);
-  return parts.join(' - ');
+  return formatChoiceLine(parts.join(' - '), msToReadableString(result.durationMs), delta.displayText, matchScore);
 };
 
 /**
  * Format a YouTube candidate line with Art Track badge, duration, and comparison reference.
- * Example: `#01: [Art Track] Title - Artist - Topic - 3:44 (+6.0s vs. iTunes entry)`
- * @param {{ title: string, channel: string, durationSec: number | null, isArtTrack: boolean, displayDelta: string }} candidate
+ * Example: `#01: [Art Track] Title - Artist - Topic - 3:44 (+6.0s vs. iTunes entry) - 87%`
+ * @param {{ title: string, channel: string, durationSec: number | null, isArtTrack: boolean, displayDelta: string, matchScore?: number | null }} candidate
  * @param {number} index
  * @returns {string}
  */
 const formatYoutubeCandidateTitle = (candidate, index) => {
   const badge = candidate.isArtTrack ? '[Art Track] ' : '';
-  const durationStr = secToReadableString(candidate.durationSec);
-  const deltaPart = candidate.displayDelta ? ` (${candidate.displayDelta})` : '';
-  return `#${String(index + 1).padStart(2, '0')}: ${badge}${candidate.title} - ${candidate.channel || 'Unknown'} - ${durationStr}${deltaPart}`;
+  const text = `#${String(index + 1).padStart(2, '0')}: ${badge}${candidate.title} - ${candidate.channel || 'Unknown'}`;
+  return formatChoiceLine(text, secToReadableString(candidate.durationSec), candidate.displayDelta, candidate.matchScore);
 };
 
 /**
@@ -82,8 +101,8 @@ const createCliPromptAdapter = () => ({
    * Choose an iTunes entry, enter an Apple Music/iTunes URL or ID, refine search, switch to Spotify, keep original metadata, or skip track.
    */
   async selectItunesMatch({ rankedCandidates, hasSpotifyCredentials, error, allowBack = false }) {
-    const choices = rankedCandidates.map(({ result, delta }, index) => ({
-      title: formatMetadataCandidateTitle(result, delta, index),
+    const choices = rankedCandidates.map(({ result, delta, match }, index) => ({
+      title: formatMetadataCandidateTitle(result, delta, index, match.score),
       value: { type: 'select', index },
     }));
 
@@ -124,9 +143,6 @@ const createCliPromptAdapter = () => ({
       const urlOrId = await askOne({ type: 'text', name: 'itunesUrl', message: 'Apple Music / iTunes URL or ID:' }, 'iTunes URL input was cancelled by user.');
       return { action: 'manual_url', urlOrId: String(urlOrId || '').trim() };
     }
-    if (selected.type === 'retry') {
-      return { action: 'retry' };
-    }
     return { action: selected.type };
   },
 
@@ -151,7 +167,7 @@ const createCliPromptAdapter = () => ({
       },
     });
     if (cancelled) {
-      throw new Error('Query input was cancelled by user.');
+      throw new PromptCancelledError('Query input was cancelled by user.');
     }
     return {
       artist: String(answers.artist ?? initial.artist ?? '').trim(),
@@ -164,8 +180,8 @@ const createCliPromptAdapter = () => ({
    * Choose a Spotify track from search results, enter a Spotify URL/ID manually, refine query, or return.
    */
   async selectSpotifyTrack({ rankedCandidates, error, allowKeepOriginal = true, allowReturn = false }) {
-    const choices = rankedCandidates.map(({ result, delta }, index) => ({
-      title: formatMetadataCandidateTitle(result, delta, index),
+    const choices = rankedCandidates.map(({ result, delta, match }, index) => ({
+      title: formatMetadataCandidateTitle(result, delta, index, match.score),
       value: { type: 'select', index },
     }));
 
@@ -246,13 +262,13 @@ const createCliPromptAdapter = () => ({
   /**
    * Handle post-download ffprobe duration mismatch.
    */
-  async handleDurationMismatch({ delta, canRematch = false }) {
+  async handleDurationMismatch({ delta, canRematch = false, matchScore = null, videoMatchScore = null }) {
     const rematchChoices = canRematch ? [{ title: "[Re-match] Search iTunes again using the file's duration", value: 'rematch' }] : [];
     return askOne(
       {
         type: 'select',
         name: 'action',
-        message: `Downloaded file duration mismatch (${delta.displayText}). Choose how to proceed:`,
+        message: `Downloaded file duration mismatch (${delta.displayText}) - entry match ${formatMatchScore(matchScore)}, video match ${formatMatchScore(videoMatchScore)}. Choose how to proceed:`,
         choices: [
           { title: '[Continue] Keep downloaded file and proceed with tagging/export', value: 'continue' },
           ...rematchChoices,
@@ -267,7 +283,7 @@ const createCliPromptAdapter = () => ({
   /**
    * Handle cover download failure.
    */
-  async handleCoverFailure({ errorMessage, hasSpotifyCoverFallback }) {
+  async handleCoverFailure({ errorMessage, hasSpotifyCoverFallback, delta = null, matchScore = null }) {
     const choices = [{ title: '[Retry] Retry downloading this cover image', value: 'retry' }];
     if (hasSpotifyCoverFallback) {
       choices.push({ title: '[Fallback] Use Spotify cover artwork instead', value: 'spotify_cover' });
@@ -278,7 +294,7 @@ const createCliPromptAdapter = () => ({
       {
         type: 'select',
         name: 'action',
-        message: `Cover artwork download failed (${errorMessage}). Choose a fallback:`,
+        message: `Cover artwork download failed (${errorMessage}). Current entry: ${delta?.displayText || 'difference unavailable'} - ${formatMatchScore(matchScore)}. Choose a fallback:`,
         choices,
       },
       'Cover fallback prompt was cancelled by user.',

@@ -1,6 +1,7 @@
 const https = require('node:https');
 
 const { writeFile } = require('./fsHelper');
+const { estimateMatch } = require('./matchHelper');
 const { DEFAULT_FETCH_TIMEOUT_MS } = require('./networkHelper');
 const { HTTPS_URL } = require('./patterns');
 
@@ -70,23 +71,27 @@ const getDurationDelta = (actualOrCandidateSec, referenceDurationMs, referenceLa
 };
 
 /**
- * Rank metadata candidates against an optional reference duration (in ms): matching durations first,
- * then unknown ones, then mismatches. Relevance order is preserved within a bucket, after `tieBreak`.
- * @param {Array<{ durationMs?: number }>} results
+ * Rank metadata candidates: clearly wrong entries last, then matching durations before unknown ones and
+ * mismatches, then `tieBreak`, then closest title and artist. Relevance order is preserved otherwise.
+ * @param {Array<{ title?: string, artist?: string, durationMs?: number }>} results
  * @param {number | null | undefined} referenceDurationMs
  * @param {string} referenceLabel
- * @param {(a: any, b: any) => number} [tieBreak]
- * @returns {Array<{ result: any, originalIndex: number, delta: ReturnType<typeof getDurationDelta>, bucket: number }>}
+ * @param {{ reference?: import('./matchHelper').MatchReference | null, tieBreak?: (a: any, b: any) => number }} [options]
+ * @returns {Array<{ result: any, originalIndex: number, delta: ReturnType<typeof getDurationDelta>, bucket: number, match: import('./matchHelper').MatchEstimate }>}
  */
-const rankByDuration = (results, referenceDurationMs, referenceLabel, tieBreak = () => 0) =>
+const rankByDuration = (results, referenceDurationMs, referenceLabel, { reference = null, tieBreak = () => 0 } = {}) =>
   [...(results || [])]
-    .slice(0, SEARCH_LIMIT)
     .map((result, originalIndex) => {
       const delta = getDurationDelta(result.durationMs / 1000, referenceDurationMs, referenceLabel);
       const bucket = delta.deltaSec === null ? 1 : delta.isMismatch ? 2 : 0;
-      return { result, originalIndex, delta, bucket };
+      const match = estimateMatch(result, { ...reference, durationMs: referenceDurationMs ?? undefined });
+      return { result, originalIndex, delta, bucket, match };
     })
-    .sort((a, b) => a.bucket - b.bucket || tieBreak(a.result, b.result) || a.originalIndex - b.originalIndex);
+    .sort((a, b) => {
+      const textStep = ({ match }) => Math.round((match.textScore ?? 0) * 10);
+      return Number(a.match.clearlyWrong) - Number(b.match.clearlyWrong) || a.bucket - b.bucket || tieBreak(a.result, b.result) || textStep(b) - textStep(a) || a.originalIndex - b.originalIndex;
+    })
+    .slice(0, SEARCH_LIMIT);
 
 /**
  * Fetch binary buffer over HTTPS, resolving relative redirects and falling back to IPv4
@@ -160,10 +165,8 @@ const downloadCoverFromUrl = async (coverFile, coverUrl) => {
 };
 
 module.exports = {
-  DURATION_WARN_THRESHOLD_SEC,
   SEARCH_LIMIT,
   downloadCoverFromUrl,
-  fetchBufferHttps,
   getDurationDelta,
   msToReadableString,
   rankByDuration,

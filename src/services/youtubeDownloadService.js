@@ -1,7 +1,8 @@
 const { mkdir, readFile, readdir } = require('node:fs/promises');
 const path = require('node:path');
 
-const { isFileExists, safeRemove, sanitizeFileName } = require('../helpers/fsHelper');
+const { isFileExists, safeRemove } = require('../helpers/fsHelper');
+const { estimateVideoMatch } = require('../helpers/matchHelper');
 const { SEARCH_LIMIT, getDurationDelta } = require('../helpers/mediaHelper');
 const { fetchWithTimeout, urlHasHostname } = require('../helpers/networkHelper');
 const {
@@ -21,9 +22,14 @@ const {
 } = require('../helpers/patterns');
 const { execCommand } = require('../helpers/processHelper');
 const { createProgressBar } = require('../helpers/progressHelper');
-const { normalizeText } = require('../helpers/textHelper');
+const { normalizeText, toPositiveNumber } = require('../helpers/textHelper');
 
 const youtubeBaseUrl = 'https://www.youtube.com';
+
+/** Below this share of the wanted title and artist, a video is listed after the others. */
+const MIN_VIDEO_TEXT_SCORE = 0.5;
+/** Durations this close are considered equal: the search relevance decides. */
+const DURATION_STEP_SEC = 0.5;
 
 /**
  * @param {string} videoId
@@ -68,7 +74,7 @@ class YoutubeDownloadService {
    * Run a `yt-dlp --flat-playlist --dump-json` search query and parse candidate entries.
    * @private
    * @param {string} searchSpec
-   * @returns {Promise<Array<{ id: string, url: string, title: string, channel: string, durationSec: number | null, description: string, isArtTrack: boolean, viewCount: number }>>}
+   * @returns {Promise<Array<{ id: string, url: string, title: string, channel: string, durationSec: number | null, isArtTrack: boolean }>>}
    */
   async runYoutubeSearch(searchSpec) {
     const args = ['--flat-playlist', '--dump-json', '--no-warnings', ...JS_RUNTIME_ARGS, searchSpec];
@@ -89,16 +95,13 @@ class YoutubeDownloadService {
         const channel = String(entry.channel || entry.uploader || '').trim();
         const description = String(entry.description || '');
         const isArtTrack = description.includes('Provided to YouTube by') || TOPIC_CHANNEL.test(channel);
-        const durationSec = Number.isFinite(Number(entry.duration)) && Number(entry.duration) > 0 ? Number(entry.duration) : null;
         entries.push({
           id,
           url: String(entry.webpage_url || entry.url || toWatchUrl(id)),
           title: String(entry.title || '').trim(),
           channel,
-          durationSec,
-          description,
+          durationSec: toPositiveNumber(entry.duration) ?? null,
           isArtTrack,
-          viewCount: Number(entry.view_count) || 0,
         });
       } catch {
         // Ignore malformed JSON lines from yt-dlp
@@ -110,9 +113,9 @@ class YoutubeDownloadService {
 
   /**
    * Search YouTube for tracks matching metadata (ISRC first when available, then artist + title),
-   * ranking YouTube Music Art Tracks and duration matches at the top (returns up to 25 candidates).
+   * ranking YouTube Music Art Tracks and duration matches at the top, and unrelated titles last (up to 25 candidates).
    * @param {{ artist?: string, title?: string, allArtists?: string[], isrc?: string, durationMs?: number, referenceLabel?: string }} query
-   * @returns {Promise<Array<{ id: string, url: string, title: string, channel: string, durationSec: number | null, isArtTrack: boolean, deltaSec: number | null, isDurationMismatch: boolean, deltaLabel: string, displayDelta: string, referenceLabel: string }>>}
+   * @returns {Promise<Array<{ id: string, url: string, title: string, channel: string, durationSec: number | null, isArtTrack: boolean, deltaSec: number | null, isDurationMismatch: boolean, displayDelta: string, referenceLabel: string, matchScore: number | null }>>}
    */
   async searchYoutubeCandidates({ artist = '', title = '', allArtists = [], isrc = '', durationMs = 0, referenceLabel = 'reference' }) {
     const targetDurationMs = Number(durationMs) > 0 ? Number(durationMs) : null;
@@ -180,30 +183,23 @@ class YoutubeDownloadService {
         bucket = 2;
       }
 
+      const match = estimateVideoMatch(item, { title: cleanTitle, artist: cleanArtist, allArtists, durationMs: targetDurationMs ?? undefined });
+
       return {
         ...item,
         originalIndex,
         deltaSec: comparison.deltaSec,
         isDurationMismatch,
-        deltaLabel: comparison.label,
         displayDelta: comparison.displayText,
         referenceLabel,
+        matchScore: match.score,
+        isUnrelated: match.textScore !== null && match.textScore < MIN_VIDEO_TEXT_SCORE,
+        durationStep: comparison.deltaSec === null ? Number.MAX_SAFE_INTEGER : Math.round(Math.abs(comparison.deltaSec) / DURATION_STEP_SEC),
         bucket,
       };
     });
 
-    candidates.sort((a, b) => {
-      if (a.bucket !== b.bucket) {
-        return a.bucket - b.bucket;
-      }
-      if (a.deltaSec !== null && b.deltaSec !== null) {
-        const absDiff = Math.abs(a.deltaSec) - Math.abs(b.deltaSec);
-        if (Math.abs(absDiff) > 0.5) {
-          return absDiff;
-        }
-      }
-      return a.originalIndex - b.originalIndex;
-    });
+    candidates.sort((a, b) => Number(a.isUnrelated) - Number(b.isUnrelated) || a.bucket - b.bucket || a.durationStep - b.durationStep || a.originalIndex - b.originalIndex);
 
     return candidates.slice(0, SEARCH_LIMIT);
   }
@@ -296,6 +292,8 @@ class YoutubeDownloadService {
 
   /**
    * Parse artist & title from YouTube oEmbed title and author_name.
+   * On a Topic channel the title is the track name alone ("Song - Remastered 2009"), so it is split only
+   * when its left part is the channel's artist.
    * @param {string} rawTitle
    * @param {string} authorName
    * @returns {OembedMetadata}
@@ -305,7 +303,8 @@ class YoutubeDownloadService {
     const cleanedAuthor = this.cleanAuthorName(authorName);
 
     const dashMatch = cleanedTitle.match(ARTIST_DASH_TITLE);
-    if (dashMatch) {
+    const isTrackNameOnly = TOPIC_CHANNEL.test(String(authorName || '')) && normalizeText(dashMatch?.[1]) !== normalizeText(cleanedAuthor);
+    if (dashMatch && !isTrackNameOnly) {
       return {
         rawTitle: String(rawTitle || ''),
         authorName: String(authorName || ''),
@@ -369,7 +368,7 @@ class YoutubeDownloadService {
     }
 
     let title = String(ytInfoJson.track || '').trim();
-    let artist = String(ytInfoJson.artist || (Array.isArray(ytInfoJson.artists) ? ytInfoJson.artists[0] : '') || '').trim();
+    let artist = String((Array.isArray(ytInfoJson.artists) ? ytInfoJson.artists[0] : '') || ytInfoJson.artist || '').trim();
     let album = String(ytInfoJson.album || '').trim();
     const isArtTrack = typeof ytInfoJson.description === 'string' && ytInfoJson.description.includes('Provided to YouTube by');
 
@@ -400,7 +399,7 @@ class YoutubeDownloadService {
    * Merge metadata following strict priority:
    * 1. User explicit values (CLI / info.json)
    * 2. Cleaned YouTube oEmbed
-   * 3. yt-dlp structured .info.json
+   * 3. yt-dlp structured .info.json (before oEmbed for an Art Track, whose data comes from the label)
    * Logs a warning whenever non-empty values differ between layers.
    * @param {Partial<ytMetadata>} userMeta
    * @param {Partial<ytMetadata>} oembedMeta
@@ -412,11 +411,9 @@ class YoutubeDownloadService {
     const resolved = { artist: '', title: '', album: '' };
 
     for (const field of ['artist', 'title', 'album']) {
-      const layers = [
-        { source: 'user', value: String(userMeta[field] || '').trim() },
-        { source: 'oEmbed', value: String(oembedMeta[field] || '').trim() },
-        { source: 'yt-dlp', value: String(ytDlpMeta[field] || '').trim() },
-      ].filter((layer) => layer.value.length > 0);
+      const oembedLayer = { source: 'oEmbed', value: String(oembedMeta[field] || '').trim() };
+      const ytDlpLayer = { source: 'yt-dlp', value: String(ytDlpMeta[field] || '').trim() };
+      const layers = [{ source: 'user', value: String(userMeta[field] || '').trim() }, ...(ytDlpMeta.isArtTrack ? [ytDlpLayer, oembedLayer] : [oembedLayer, ytDlpLayer])].filter((layer) => layer.value.length > 0);
 
       if (layers.length === 0) {
         resolved[field] = '';
@@ -526,8 +523,7 @@ class YoutubeDownloadService {
     }
 
     const ytDlp = this.extractStructuredMetadata(ytInfo);
-    const rawDuration = Number(ytInfo?.duration);
-    const durationSec = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : null;
+    const durationSec = toPositiveNumber(ytInfo?.duration) ?? null;
     const durationMs = durationSec !== null ? Math.round(durationSec * 1000) : undefined;
     const merged = this.mergeMetadata({}, oembed, ytDlp);
 
@@ -540,18 +536,6 @@ class YoutubeDownloadService {
       durationMs,
       merged,
     };
-  }
-
-  /**
-   * Remove any stale files matching a prefix in `workDir` before a new yt-dlp download.
-   * @private
-   * @param {string} workDir
-   * @param {string} prefix
-   * @returns {Promise<void>}
-   */
-  async cleanupPrefix(workDir, prefix) {
-    const entries = await readdir(workDir);
-    await Promise.all(entries.filter((entry) => entry.startsWith(prefix)).map((entry) => safeRemove(path.join(workDir, entry))));
   }
 
   /**
@@ -619,38 +603,33 @@ class YoutubeDownloadService {
   }
 
   /**
-   * Validate the request, create `workDir` and clear stale files before a download.
+   * Validate the request and create `workDir`. The file name is fixed because each track has its own folder.
    * @private
    * @param {string} videoIdOrUrl
-   * @param {{ artist: string, title: string, workDir?: string, suffix: string, fallbackName: string }} params
-   * @returns {Promise<{ videoUrl: string, workDir: string, prefix: string, outputTemplate: string }>}
+   * @param {string | undefined} workDir
+   * @param {string} prefix
+   * @returns {Promise<{ videoUrl: string, outputTemplate: string }>}
    */
-  async prepareDownload(videoIdOrUrl, { artist, title, workDir, suffix, fallbackName }) {
+  async prepareDownload(videoIdOrUrl, workDir, prefix) {
     const videoUrl = this.parseYoutubeVideoUrl(videoIdOrUrl).canonicalUrl;
     if (!workDir) {
       throw new Error('A workDir is required to download media.');
     }
     await mkdir(workDir, { recursive: true });
-
-    const baseName = sanitizeFileName(`${artist}_${title}`) || fallbackName;
-    const prefix = `${baseName}.${suffix}.`;
-    await this.cleanupPrefix(workDir, prefix);
-
-    return { videoUrl, workDir, prefix, outputTemplate: path.join(workDir, `${prefix}%(ext)s`) };
+    return { videoUrl, outputTemplate: path.join(workDir, `${prefix}%(ext)s`) };
   }
 
   /**
    * Download the highest quality audio stream available into `workDir` (raw container/codec, no conversion).
    * Also extracts structured metadata and `sourceFormatId` via --write-info-json in a single yt-dlp run.
    * @param {string} videoIdOrUrl
-   * @param {string} [artist]
-   * @param {string} [title]
    * @param {{ workDir: string }} options
    * @returns {Promise<{ filePath: string, ytDlpMetadata: ytMetadata, sourceFormatId: string | null }>}
    */
-  async downloadAudioFromVideoId(videoIdOrUrl, artist = '', title = '', options = {}) {
-    const { videoUrl, workDir, prefix, outputTemplate } = await this.prepareDownload(videoIdOrUrl, { artist, title, workDir: options.workDir, suffix: 'raw', fallbackName: 'audio_download' });
-    const args = ['--no-playlist', '--write-info-json', '-f', 'bestaudio/best', '-o', outputTemplate, videoUrl];
+  async downloadAudioFromVideoId(videoIdOrUrl, { workDir }) {
+    const prefix = 'audio.';
+    const { videoUrl, outputTemplate } = await this.prepareDownload(videoIdOrUrl, workDir, prefix);
+    const args = ['--no-playlist', '--force-overwrites', '--write-info-json', '-f', 'bestaudio/best', '-o', outputTemplate, videoUrl];
 
     console.log(`-- Downloading best quality audio from YouTube via yt-dlp (${videoUrl})`);
     await this.runYtDlp(args);
@@ -665,17 +644,17 @@ class YoutubeDownloadService {
    * Download the highest quality video + audio merged into .mp4 into `workDir` using yt-dlp.
    * Also extracts structured metadata and `sourceFormatId` via --write-info-json in a single yt-dlp run.
    * @param {string} videoIdOrUrl
-   * @param {string} [artist]
-   * @param {string} [title]
    * @param {{ workDir: string }} options
    * @returns {Promise<{ filePath: string, ytDlpMetadata: ytMetadata, sourceFormatId: string | null }>}
    */
-  async downloadVideoFromVideoId(videoIdOrUrl, artist = '', title = '', options = {}) {
-    const { videoUrl, workDir, prefix, outputTemplate } = await this.prepareDownload(videoIdOrUrl, { artist, title, workDir: options.workDir, suffix: 'rawvideo', fallbackName: 'video_download' });
+  async downloadVideoFromVideoId(videoIdOrUrl, { workDir }) {
+    const prefix = 'video.';
+    const { videoUrl, outputTemplate } = await this.prepareDownload(videoIdOrUrl, workDir, prefix);
     const expectedVideoFile = path.join(workDir, `${prefix}mp4`);
 
     const args = [
       '--no-playlist',
+      '--force-overwrites',
       '--write-info-json',
       '-f',
       'bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best',
@@ -697,6 +676,5 @@ class YoutubeDownloadService {
 }
 
 module.exports = {
-  YoutubeDownloadService,
   ytdlService: YoutubeDownloadService.getInstance(),
 };

@@ -302,7 +302,6 @@ const resolveCliRequest = async (argv = process.argv.slice(2), infoJsonPath = pa
 };
 
 module.exports = {
-  ALLOWED_FLAGS,
   HELP_TEXT,
   normalizeInfoJson,
   normalizeRequest,

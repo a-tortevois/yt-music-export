@@ -1,5 +1,5 @@
 const { createTrackReport } = require('../../models/trackReport');
-const { buildSummary, expandRequest, resolveDeps, runTracks } = require('../pipeline');
+const { CANCELLED_REASON, buildSummary, expandRequest, resolveDeps, runTracks } = require('../pipeline');
 const { parseInputLines } = require('./inputList');
 
 /**
@@ -60,6 +60,7 @@ const runFileBatch = async ({ file, lines, totalLines, options }, deps = {}) => 
   /** First line that produced each track, keyed by `provider:id`. */
   const lineByTrack = new Map();
   const tracksPerLine = [];
+  let cancelled = false;
   const add = (report) => reports.push({ ...report, index: reports.length + 1 });
 
   for (const entry of entries) {
@@ -68,7 +69,12 @@ const runFileBatch = async ({ file, lines, totalLines, options }, deps = {}) => 
       continue;
     }
 
-    const request = { ...entry.request, options, source: { file, line: entry.line } };
+    if (cancelled) {
+      add(lineReport(file, entry, 'skipped', CANCELLED_REASON));
+      continue;
+    }
+
+    const request = { ...entry.request, options };
     const isSingle = request.resourceType === 'track' || request.resourceType === 'video';
     console.log(`\n--- Line ${entry.line}: ${entry.raw}`);
 
@@ -77,7 +83,7 @@ const runFileBatch = async ({ file, lines, totalLines, options }, deps = {}) => 
         throw new Error('spotify_credentials_missing: Spotify albums require clientId/clientSecret in src/services/spotify.secret.js');
       }
       const expansion = await expandRequest(request, services);
-      const trackReports = await runTracks({
+      const { reports: trackReports, cancelled: stopped } = await runTracks({
         request,
         expansion,
         promptAdapter,
@@ -97,6 +103,7 @@ const runFileBatch = async ({ file, lines, totalLines, options }, deps = {}) => 
         },
       });
 
+      cancelled = stopped;
       if (trackReports.length === 0) {
         throw new Error(`No tracks found in this ${request.resourceType}.`);
       }
@@ -129,6 +136,7 @@ const runFileBatch = async ({ file, lines, totalLines, options }, deps = {}) => 
     total: reports.length,
     tracks: reports,
     summary: buildSummary(reports),
+    cancelled,
     fileSummary: {
       linesRead: totalLines,
       ignored: totalLines - lines.length,

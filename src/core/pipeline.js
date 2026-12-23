@@ -1,8 +1,10 @@
 const path = require('node:path');
 
 const { validateMediaFile } = require('../helpers/ffmpegHelper');
-const { createTempWorkspace, safeRemove, sanitizeFileName } = require('../helpers/fsHelper');
+const { createTempWorkspace, defaultCacheRoot, removeWorkspace, safeRemove, sanitizeFileName } = require('../helpers/fsHelper');
+const { estimateMatch, estimateVideoMatch, formatMatchScore } = require('../helpers/matchHelper');
 const { downloadCoverFromUrl, getDurationDelta } = require('../helpers/mediaHelper');
+const { PromptCancelledError } = require('../models/errors');
 const { createTrackReport } = require('../models/trackReport');
 const { itunesService } = require('../services/itunesService');
 const { spotifyService } = require('../services/spotifyService');
@@ -10,7 +12,7 @@ const { ytdlService } = require('../services/youtubeDownloadService');
 const { publishTrackOutputs } = require('./filePublisher');
 const { mergeTrackMetadata } = require('./metadataMerge');
 
-const defaultCacheRoot = path.join(__dirname, '../../.cache');
+const CANCELLED_REASON = 'Cancelled by user';
 
 /**
  * @typedef {import('../models/types').NormalizedRequest} NormalizedRequest
@@ -41,56 +43,29 @@ const defaultCacheRoot = path.join(__dirname, '../../.cache');
  * @property {(currentQuery: { artist: string, title: string, album: string }, includeAlbum?: boolean) => Promise<{ artist: string, title: string, album: string }>} promptRefineQuery
  * @property {(ctx: { rankedCandidates: any[], error: Error | null, allowKeepOriginal?: boolean, allowReturn?: boolean }) => Promise<{ action: 'select', item: TrackMetadata } | { action: 'manual_url', urlOrId: string } | { action: 'retry' | 'back' | 'keep_original' | 'skip_track' }>} selectSpotifyTrack
  * @property {(ctx: { candidates: any[], error: Error | null }) => Promise<{ action: 'select', candidate: any } | { action: 'manual_video', videoIdOrUrl: string } | { action: 'retry' | 'spotify_isrc_fallback' | 'skip_track' }>} selectYoutubeCandidate
- * @property {(ctx: { delta: import('../models/types').DurationComparison, canRematch?: boolean }) => Promise<'continue' | 'rematch' | 'reselect_video' | 'skip_track'>} handleDurationMismatch
- * @property {(ctx: { errorMessage: string, hasSpotifyCoverFallback: boolean }) => Promise<'retry' | 'spotify_cover' | 'no_cover' | 'skip_track'>} handleCoverFailure
+ * @property {(ctx: { delta: import('../models/types').DurationComparison, canRematch?: boolean, matchScore: number | null, videoMatchScore: number | null }) => Promise<'continue' | 'rematch' | 'reselect_video' | 'skip_track'>} handleDurationMismatch
+ * @property {(ctx: { errorMessage: string, hasSpotifyCoverFallback: boolean, delta: import('../models/types').DurationComparison | null, matchScore: number | null }) => Promise<'retry' | 'spotify_cover' | 'no_cover' | 'skip_track'>} handleCoverFailure
  * @property {(ctx: { invalidLines: import('../models/types').ParsedInputLine[], validCount: number }) => Promise<boolean>} confirmInvalidLines
  */
 
 /**
- * Headless / `--auto` adapter that makes deterministic top-ranked choices without interactive prompts.
- * @returns {PromptAdapter}
+ * What candidates are compared to. The full artist list is dropped once the user changes the artist.
+ * @returns {import('../helpers/matchHelper').MatchReference}
  */
-const createAutoPromptAdapter = () => ({
-  async confirmInvalidLines() {
-    return true;
-  },
-  async selectItunesMatch({ rankedCandidates, error }) {
-    if (error) {
-      throw error;
-    }
-    if (rankedCandidates.length > 0) {
-      return { action: 'select', item: rankedCandidates[0].result };
-    }
-    return { action: 'keep_original' };
-  },
-  async promptRefineQuery(currentQuery) {
-    return currentQuery;
-  },
-  async selectSpotifyTrack({ rankedCandidates, error }) {
-    if (error) {
-      throw error;
-    }
-    if (rankedCandidates.length > 0) {
-      return { action: 'select', item: rankedCandidates[0].result };
-    }
-    return { action: 'keep_original' };
-  },
-  async selectYoutubeCandidate({ candidates, error }) {
-    if (error) {
-      throw error;
-    }
-    if (candidates.length === 0) {
-      throw new Error('No YouTube candidates found in --auto mode.');
-    }
-    return { action: 'select', candidate: candidates[0] };
-  },
-  async handleDurationMismatch() {
-    return 'continue';
-  },
-  async handleCoverFailure({ hasSpotifyCoverFallback }) {
-    return hasSpotifyCoverFallback ? 'spotify_cover' : 'no_cover';
-  },
+const toMatchReference = (query, sourceArtist, allArtists, durationMs) => ({
+  title: query.title,
+  artist: query.artist,
+  allArtists: query.artist === sourceArtist ? allArtists : undefined,
+  durationMs,
 });
+
+/**
+ * Print the duration delta and match estimate of an entry typed by URL/ID, which no list displayed.
+ * @param {string} name
+ * @param {string} deltaText
+ * @param {number | null} matchScore
+ */
+const logTypedEntry = (name, deltaText, matchScore) => console.log(`-- Using ${name} (${deltaText}) - ${formatMatchScore(matchScore)}`);
 
 /**
  * Resolve Spotify track via search or manual URL/ID, always showing duration delta against `referenceDurationMs`.
@@ -102,9 +77,10 @@ const createAutoPromptAdapter = () => ({
  *   spotifySvc: typeof spotifyService,
  *   allowKeepOriginal?: boolean,
  *   allowReturn?: boolean,
+ *   allArtists?: string[],
  * }} params
  */
-const resolveSpotifyInteractive = async ({ initialQuery, referenceDurationMs, referenceLabel, promptAdapter, spotifySvc, allowKeepOriginal = true, allowReturn = false }) => {
+const resolveSpotifyInteractive = async ({ initialQuery, referenceDurationMs, referenceLabel, promptAdapter, spotifySvc, allowKeepOriginal = true, allowReturn = false, allArtists }) => {
   let query = { ...initialQuery };
 
   while (true) {
@@ -124,7 +100,8 @@ const resolveSpotifyInteractive = async ({ initialQuery, referenceDurationMs, re
       }
     }
 
-    const rankedCandidates = spotifySvc.rankCandidates(results, referenceDurationMs, referenceLabel);
+    const reference = toMatchReference(query, initialQuery.artist, allArtists, referenceDurationMs);
+    const rankedCandidates = spotifySvc.rankCandidates(results, referenceDurationMs, referenceLabel, reference);
     const choice = await promptAdapter.selectSpotifyTrack({
       rankedCandidates,
       error: searchError,
@@ -146,6 +123,7 @@ const resolveSpotifyInteractive = async ({ initialQuery, referenceDurationMs, re
       }
       try {
         const track = await spotifySvc.getTrackByUrlOrId(choice.urlOrId);
+        logTypedEntry(`${track.title} - ${track.artist || 'Unknown'}`, getDurationDelta(track.durationMs / 1000, referenceDurationMs, referenceLabel).displayText, estimateMatch(track, reference).score);
         return { status: 'selected', track };
       } catch (err) {
         console.warn(`[WARN] ${err?.message || err}`);
@@ -172,15 +150,17 @@ const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront,
     return {
       skipped: false,
       itunesMatched: false,
+      matchScore: null,
       enrichedMeta: mergeTrackMetadata(null, sourceMeta, overrides),
       spotifyCoverUrl,
       spotifyTrackMeta,
       warnings,
     };
   };
-  const matchedResult = (entry, itunesMatched = true) => ({
+  const matchedResult = (entry, itunesMatched, matchScore) => ({
     skipped: false,
     itunesMatched,
+    matchScore,
     enrichedMeta: mergeTrackMetadata(entry, sourceMeta, overrides),
     spotifyCoverUrl,
     spotifyTrackMeta,
@@ -196,7 +176,8 @@ const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront,
   });
 
   if (isAlreadyItunes && sourceMeta.title && sourceMeta.artist) {
-    return matchedResult(sourceMeta, true);
+    // The entry was requested by ID: there is nothing to compare it to.
+    return matchedResult(sourceMeta, true, null);
   }
 
   let query = {
@@ -207,20 +188,27 @@ const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront,
   const referenceDurationMs = reference?.durationMs ?? sourceMeta.durationMs;
   const referenceLabel = reference?.label ?? (sourceMeta.source === 'spotify' ? 'Spotify entry' : sourceMeta.source === 'youtube' ? 'YouTube probe' : 'source');
 
-  while (true) {
-    let candidates = [];
-    let searchError = null;
+  /** Kept between menus: null when the query has to be searched. */
+  let candidates = null;
+  let searchError = null;
 
-    if (query.artist || query.title || query.album) {
-      try {
-        candidates = await itunesSvc.searchForItem({ artist: query.artist, album: query.album, track: query.title, country: storefront });
-      } catch (err) {
-        searchError = err;
-        warnings.push(err?.message || String(err));
+  while (true) {
+    if (!candidates) {
+      candidates = [];
+      searchError = null;
+      if (query.artist || query.title || query.album) {
+        try {
+          candidates = await itunesSvc.searchForItem({ artist: query.artist, album: query.album, track: query.title, country: storefront });
+        } catch (err) {
+          searchError = err;
+          warnings.push(err?.message || String(err));
+        }
       }
     }
 
-    const rankedCandidates = itunesSvc.rankCandidates(candidates, referenceDurationMs, referenceLabel, editionPreference);
+    const matchReference = toMatchReference(query, sourceMeta.artist, sourceMeta.allArtists, referenceDurationMs);
+    const scoreOf = (entry) => estimateMatch(entry, matchReference).score;
+    const rankedCandidates = itunesSvc.rankCandidates(candidates, referenceDurationMs, referenceLabel, editionPreference, matchReference);
 
     if (auto) {
       if (searchError) {
@@ -228,7 +216,13 @@ const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront,
         return keepOriginalResult();
       }
       if (rankedCandidates.length > 0) {
-        return matchedResult(rankedCandidates[0].result, true);
+        const { result, match } = rankedCandidates[0];
+        if (match?.clearlyWrong) {
+          const warning = `Closest iTunes entry "${result.title} - ${result.artist}" is clearly another track (${formatMatchScore(match.score)}); kept original metadata.`;
+          console.warn(`[WARN] ${warning}`);
+          return keepOriginalResult(warning);
+        }
+        return matchedResult(result, true, scoreOf(result));
       }
       return keepOriginalResult('No iTunes match found in --auto mode; kept original metadata without Apple match validation.');
     }
@@ -241,7 +235,7 @@ const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront,
     });
 
     if (decision.action === 'select') {
-      return matchedResult(decision.item, true);
+      return matchedResult(decision.item, true, scoreOf(decision.item));
     }
     if (decision.action === 'skip_track') {
       return skippedResult();
@@ -254,6 +248,7 @@ const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront,
     }
     if (decision.action === 'retry') {
       query = await promptAdapter.promptRefineQuery(query, true);
+      candidates = null;
       continue;
     }
     if (decision.action === 'manual_url') {
@@ -268,19 +263,13 @@ const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront,
           continue;
         }
         if (lookupTracks.length === 1) {
-          return matchedResult(lookupTracks[0], true);
+          const [entry] = lookupTracks;
+          logTypedEntry(`${entry.title} - ${entry.artist}`, getDurationDelta(entry.durationMs / 1000, referenceDurationMs, referenceLabel).displayText, scoreOf(entry));
+          return matchedResult(entry, true, scoreOf(entry));
         }
-        const manualRanked = itunesSvc.rankCandidates(lookupTracks, referenceDurationMs, referenceLabel, editionPreference);
-        const subDecision = await promptAdapter.selectItunesMatch({ rankedCandidates: manualRanked, hasSpotifyCredentials: spotifySvc.hasCredentials(), error: null, allowBack });
-        if (subDecision.action === 'select') {
-          return matchedResult(subDecision.item, true);
-        }
-        if (subDecision.action === 'skip_track') {
-          return skippedResult();
-        }
-        if (subDecision.action === 'back') {
-          return { back: true };
-        }
+        // An album: its tracks become the candidates of the same menu.
+        candidates = lookupTracks;
+        searchError = null;
       } catch (err) {
         console.warn(`[WARN] ${err?.message || err}`);
       }
@@ -289,6 +278,7 @@ const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront,
     if (decision.action === 'spotify_fallback') {
       const spResult = await resolveSpotifyInteractive({
         initialQuery: query,
+        allArtists: matchReference.allArtists,
         referenceDurationMs,
         referenceLabel,
         promptAdapter,
@@ -300,7 +290,7 @@ const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront,
         spotifyTrackMeta = spResult.track;
         spotifyCoverUrl = spResult.track.coverUrl || spotifyCoverUrl;
         warnings.push('Using Spotify metadata fallback (not validated against Apple match).');
-        return matchedResult(spResult.track, false);
+        return matchedResult(spResult.track, false, scoreOf(spResult.track));
       }
       if (spResult.status === 'keep_original') {
         return keepOriginalResult('Using original metadata (not validated against Apple match).');
@@ -333,14 +323,19 @@ const resolveYoutubeCandidate = async ({ metadata, itunesMatched, auto, promptAd
     referenceLabel: itunesMatched ? 'iTunes entry' : metadata.source === 'spotify' ? 'Spotify entry' : 'reference',
   };
 
-  while (true) {
-    let candidates = [];
-    let searchError = null;
+  /** Kept between menus: null when the query has to be searched. */
+  let candidates = null;
+  let searchError = null;
 
-    try {
-      candidates = await ytdlSvc.searchYoutubeCandidates(ytQuery);
-    } catch (err) {
-      searchError = err;
+  while (true) {
+    if (!candidates) {
+      candidates = [];
+      searchError = null;
+      try {
+        candidates = await ytdlSvc.searchYoutubeCandidates(ytQuery);
+      } catch (err) {
+        searchError = err;
+      }
     }
 
     if (auto) {
@@ -370,6 +365,7 @@ const resolveYoutubeCandidate = async ({ metadata, itunesMatched, auto, promptAd
         allArtists: refined.artist ? [refined.artist] : [],
         isrc: '',
       };
+      candidates = null;
       continue;
     }
     if (decision.action === 'manual_video') {
@@ -379,6 +375,7 @@ const resolveYoutubeCandidate = async ({ metadata, itunesMatched, auto, promptAd
       }
       try {
         const parsed = ytdlSvc.parseYoutubeVideoUrl(decision.videoIdOrUrl);
+        logTypedEntry(`YouTube video ${parsed.videoId}`, getDurationDelta(null, ytQuery.durationMs, ytQuery.referenceLabel).displayText, null);
         return {
           skipped: false,
           candidate: {
@@ -388,6 +385,7 @@ const resolveYoutubeCandidate = async ({ metadata, itunesMatched, auto, promptAd
             channel: 'Manual entry',
             durationSec: null,
             isArtTrack: false,
+            isManual: true,
           },
         };
       } catch (err) {
@@ -402,6 +400,7 @@ const resolveYoutubeCandidate = async ({ metadata, itunesMatched, auto, promptAd
           title: ytQuery.title,
           album: metadata.album || '',
         },
+        allArtists: ytQuery.allArtists,
         referenceDurationMs: metadata.durationMs,
         referenceLabel: ytQuery.referenceLabel,
         promptAdapter,
@@ -419,6 +418,7 @@ const resolveYoutubeCandidate = async ({ metadata, itunesMatched, auto, promptAd
           isrc: spResult.track.isrc || '',
           allArtists: spResult.track.allArtists?.length ? spResult.track.allArtists : ytQuery.allArtists,
         };
+        candidates = null;
         if (!spResult.track.isrc) {
           console.warn('[WARN] Selected Spotify track does not expose an ISRC; re-searching YouTube with updated artist list.');
         }
@@ -430,7 +430,7 @@ const resolveYoutubeCandidate = async ({ metadata, itunesMatched, auto, promptAd
 /**
  * Download cover artwork with Spotify cover fallback when iTunes artwork is unavailable or fails.
  */
-const downloadCoverWithFallback = async ({ workDir, primaryCoverUrl, spotifyCoverUrl, auto, promptAdapter }) => {
+const downloadCoverWithFallback = async ({ workDir, primaryCoverUrl, spotifyCoverUrl, auto, promptAdapter, delta = null, matchScore = null }) => {
   const coverDest = path.join(workDir, 'cover.jpg');
   let currentUrl = primaryCoverUrl || spotifyCoverUrl || null;
 
@@ -451,7 +451,7 @@ const downloadCoverWithFallback = async ({ workDir, primaryCoverUrl, spotifyCove
         return { skipped: false, coverFile: null };
       }
 
-      const action = await promptAdapter.handleCoverFailure({ errorMessage, hasSpotifyCoverFallback });
+      const action = await promptAdapter.handleCoverFailure({ errorMessage, hasSpotifyCoverFallback, delta, matchScore });
       if (action === 'retry') {
         continue;
       }
@@ -470,6 +470,7 @@ const downloadCoverWithFallback = async ({ workDir, primaryCoverUrl, spotifyCove
 
   return { skipped: false, coverFile: null };
 };
+
 /**
  * Download media, validate via ffprobe, handle a duration mismatch (iTunes re-match or video re-selection),
  * download cover, and publish files.
@@ -532,14 +533,14 @@ const downloadValidateAndPublish = async ({
     sourceFormatId = null;
 
     if (video || videoOnly) {
-      const videoDl = await ytdlSvc.downloadVideoFromVideoId(selectedCandidate.url, finalMetadata.artist, finalMetadata.title, { workDir });
+      const videoDl = await ytdlSvc.downloadVideoFromVideoId(selectedCandidate.url, { workDir });
       rawVideoFile = videoDl.filePath;
       sourceFormatId = videoDl.sourceFormatId ?? null;
       if (!videoDl.ytDlpMetadata.isArtTrack && !videoOnly) {
         report.warnings.push('Selected video does not appear to be a YouTube Music Art Track.');
       }
     } else {
-      const audioDl = await ytdlSvc.downloadAudioFromVideoId(selectedCandidate.url, finalMetadata.artist, finalMetadata.title, { workDir });
+      const audioDl = await ytdlSvc.downloadAudioFromVideoId(selectedCandidate.url, { workDir });
       rawAudioFile = audioDl.filePath;
       sourceFormatId = audioDl.sourceFormatId ?? null;
       if (!audioDl.ytDlpMetadata.isArtTrack) {
@@ -573,7 +574,9 @@ const downloadValidateAndPublish = async ({
       if (auto) {
         break;
       }
-      action = await promptAdapter.handleDurationMismatch({ delta: postDelta, canRematch: Boolean(rematch) });
+      // Estimated here because a re-match changes the entry the video is compared to.
+      const videoMatchScore = selectedCandidate.isManual ? null : estimateVideoMatch(selectedCandidate, finalMetadata).score;
+      action = await promptAdapter.handleDurationMismatch({ delta: postDelta, canRematch: Boolean(rematch), matchScore: report.matchScore, videoMatchScore });
       if (action !== 'rematch') {
         break;
       }
@@ -610,6 +613,8 @@ const downloadValidateAndPublish = async ({
       spotifyCoverUrl,
       auto,
       promptAdapter,
+      delta: report.durationCheck.delta,
+      matchScore: report.matchScore,
     });
     if (coverResult.skipped) {
       report.status = 'skipped';
@@ -653,13 +658,13 @@ const downloadValidateAndPublish = async ({
  *   sourceTrack: Partial<TrackMetadata> | null,
  *   outputDir: string,
  *   promptAdapter: PromptAdapter,
- *   cacheRoot?: string,
+ *   cacheRoot: string,
  *   services?: { itunesSvc?: typeof itunesService, spotifySvc?: typeof spotifyService, ytdlSvc?: typeof ytdlService },
  * }} params
- * @returns {Promise<TrackReport>}
+ * @returns {Promise<TrackReport>} Rejects only with a `PromptCancelledError`.
  * `editionPreference` is shared by the tracks of one album and receives the first matched collection.
  */
-const processTrackItem = async ({ index, request, sourceTrack, outputDir, promptAdapter, cacheRoot = defaultCacheRoot, services = {}, editionPreference = null }) => {
+const processTrackItem = async ({ index, request, sourceTrack, outputDir, promptAdapter, cacheRoot, services = {}, editionPreference = null }) => {
   const itunesSvc = services.itunesSvc || itunesService;
   const spotifySvc = services.spotifySvc || spotifyService;
   const ytdlSvc = services.ytdlSvc || ytdlService;
@@ -676,15 +681,9 @@ const processTrackItem = async ({ index, request, sourceTrack, outputDir, prompt
     },
   });
 
-  if (sourceTrack?.isPlayable === false) {
-    report.status = 'skipped';
-    report.reason = sourceTrack.unavailableReason || 'Track is unavailable or unplayable.';
-    return report;
-  }
-
   let workDir = '';
   try {
-    workDir = await createTempWorkspace(cacheRoot, `track-${index}-`);
+    workDir = await createTempWorkspace(cacheRoot, index);
 
     let effectiveSourceMeta = sourceTrack ? { ...sourceTrack } : {};
     const directVideoId = request.provider === 'youtube' ? request.resourceId : '';
@@ -732,6 +731,7 @@ const processTrackItem = async ({ index, request, sourceTrack, outputDir, prompt
         return report;
       }
       report.itunesMatched = enrichment.itunesMatched;
+      report.matchScore = enrichment.matchScore;
       finalMetadata = enrichment.enrichedMeta;
       // Pin the first matched iTunes collection so the rest of the album stays on that edition.
       pinEdition(enrichment.itunesMatched, finalMetadata);
@@ -758,6 +758,7 @@ const processTrackItem = async ({ index, request, sourceTrack, outputDir, prompt
       }
       report.warnings.push(...enrichment.warnings);
       report.itunesMatched = enrichment.itunesMatched;
+      report.matchScore = enrichment.matchScore;
       report.selectedMetadata = toSelectedMetadata(enrichment.enrichedMeta);
       pinEdition(enrichment.itunesMatched, enrichment.enrichedMeta);
       return { action: 'updated', finalMetadata: enrichment.enrichedMeta, itunesMatched: enrichment.itunesMatched, spotifyCoverUrl: enrichment.spotifyCoverUrl };
@@ -790,11 +791,14 @@ const processTrackItem = async ({ index, request, sourceTrack, outputDir, prompt
       services: { itunesSvc, spotifySvc, ytdlSvc },
     });
   } catch (err) {
+    if (err instanceof PromptCancelledError) {
+      throw err;
+    }
     report.status = 'failed';
     report.reason = err?.message || String(err);
     return report;
   } finally {
-    await safeRemove(workDir);
+    await removeWorkspace(workDir);
   }
 };
 
@@ -900,6 +904,7 @@ const expandRequest = async (request, { itunesSvc, spotifySvc }) => {
 
 /**
  * Process the tracks of an expanded request one at a time. Report `index` is the position in the resource.
+ * When the user cancels a prompt, the current and remaining tracks are reported as skipped.
  * @param {{
  *   request: NormalizedRequest,
  *   expansion: Expansion,
@@ -908,46 +913,57 @@ const expandRequest = async (request, { itunesSvc, spotifySvc }) => {
  *   services: { itunesSvc: typeof itunesService, spotifySvc: typeof spotifyService, ytdlSvc: typeof ytdlService },
  *   duplicateOf?: (sourceTrack: Partial<TrackMetadata> | null) => string | null,
  * }} params
- * @returns {Promise<TrackReport[]>}
+ * @returns {Promise<{ reports: TrackReport[], cancelled: boolean }>}
  */
 const runTracks = async ({ request, expansion, promptAdapter, cacheRoot, services, duplicateOf }) => {
   const { tracks, unavailable, outputDir, editionPreference } = expansion;
   const reports = unavailable.map((entry) => unavailableReport(request, entry));
   // Unavailable entries keep their album/playlist position; playable tracks fill the remaining ones.
   const takenPositions = new Set(reports.map((r) => r.index));
+  const skippedReport = (index, sourceTrack, reason) => ({
+    ...unavailableReport(request, { index, title: '', reason }),
+    selectedMetadata: sourceTrack ? { title: sourceTrack.title, artist: sourceTrack.artist } : null,
+    reason,
+  });
+  let cancelled = false;
   let trackIndex = 0;
   for (const sourceTrack of tracks) {
     do {
       trackIndex += 1;
     } while (takenPositions.has(trackIndex));
 
-    const duplicateReason = duplicateOf?.(sourceTrack);
-    if (duplicateReason) {
-      reports.push({
-        ...unavailableReport(request, { index: trackIndex, title: '', reason: duplicateReason }),
-        selectedMetadata: sourceTrack ? { title: sourceTrack.title, artist: sourceTrack.artist } : null,
-        reason: duplicateReason,
-      });
+    const skipReason = cancelled ? CANCELLED_REASON : duplicateOf?.(sourceTrack);
+    if (skipReason) {
+      reports.push(skippedReport(trackIndex, sourceTrack, skipReason));
       continue;
     }
 
     if (tracks.length > 1 && sourceTrack) {
       console.log(`\n=== [${trackIndex}/${tracks.length + takenPositions.size}] ${sourceTrack.artist || 'Unknown'} - ${sourceTrack.title || 'Unknown'} ===`);
     }
-    reports.push(
-      await processTrackItem({
-        index: trackIndex,
-        request,
-        sourceTrack,
-        outputDir,
-        promptAdapter,
-        cacheRoot,
-        services,
-        editionPreference,
-      }),
-    );
+    try {
+      reports.push(
+        await processTrackItem({
+          index: trackIndex,
+          request,
+          sourceTrack,
+          outputDir,
+          promptAdapter,
+          cacheRoot,
+          services,
+          editionPreference,
+        }),
+      );
+    } catch (err) {
+      if (!(err instanceof PromptCancelledError)) {
+        throw err;
+      }
+      cancelled = true;
+      console.warn(`\n[WARN] ${err.message} Stopping.`);
+      reports.push(skippedReport(trackIndex, sourceTrack, CANCELLED_REASON));
+    }
   }
-  return reports.sort((a, b) => a.index - b.index);
+  return { reports: reports.sort((a, b) => a.index - b.index), cancelled };
 };
 
 /**
@@ -962,19 +978,24 @@ const buildSummary = (reports) => ({
 });
 
 /**
- * Apply the service overrides and pick the prompt adapter shared by single runs and file batches.
+ * Apply the service overrides shared by single runs and file batches.
  * @param {{ auto: boolean }} options
  * @param {PipelineDeps} deps
  */
-const resolveDeps = (options, deps) => ({
-  services: {
-    itunesSvc: deps.services?.itunesSvc || itunesService,
-    spotifySvc: deps.services?.spotifySvc || spotifyService,
-    ytdlSvc: deps.services?.ytdlSvc || ytdlService,
-  },
-  promptAdapter: options.auto ? createAutoPromptAdapter() : deps.promptAdapter || createAutoPromptAdapter(),
-  cacheRoot: deps.cacheRoot || defaultCacheRoot,
-});
+const resolveDeps = (options, deps) => {
+  if (!options.auto && !deps.promptAdapter) {
+    throw new Error('A promptAdapter is required unless the "auto" option is set.');
+  }
+  return {
+    services: {
+      itunesSvc: deps.services?.itunesSvc || itunesService,
+      spotifySvc: deps.services?.spotifySvc || spotifyService,
+      ytdlSvc: deps.services?.ytdlSvc || ytdlService,
+    },
+    promptAdapter: deps.promptAdapter,
+    cacheRoot: deps.cacheRoot || defaultCacheRoot,
+  };
+};
 
 /**
  * Execute a normalized request (single track/video or ordered album/playlist batch) and return a structured `BatchReport`.
@@ -985,7 +1006,10 @@ const resolveDeps = (options, deps) => ({
 const runPipeline = async (request, deps = {}) => {
   const { services, promptAdapter, cacheRoot } = resolveDeps(request.options, deps);
   const expansion = await expandRequest(request, services);
-  const reports = await runTracks({ request, expansion, promptAdapter, cacheRoot, services });
+  const { reports, cancelled } = await runTracks({ request, expansion, promptAdapter, cacheRoot, services });
+  if (reports.length === 0) {
+    throw new Error(`No tracks found in this ${request.resourceType}.`);
+  }
 
   return {
     request,
@@ -993,18 +1017,16 @@ const runPipeline = async (request, deps = {}) => {
     total: reports.length,
     tracks: reports,
     summary: buildSummary(reports),
+    cancelled,
   };
 };
 
 module.exports = {
+  CANCELLED_REASON,
   buildSummary,
-  createAutoPromptAdapter,
-  downloadCoverWithFallback,
   expandRequest,
-  processTrackItem,
-  resolveSpotifyInteractive,
-  resolveTrackEnrichment,
   resolveDeps,
+  resolveTrackEnrichment,
   resolveYoutubeCandidate,
   runPipeline,
   runTracks,

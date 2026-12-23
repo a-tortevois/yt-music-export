@@ -4,7 +4,6 @@ const { ANY_LINE_BREAK } = require('./patterns');
 
 /**
  * @typedef {object} ExecCommandOptions
- * @property {boolean} [inheritStdio]
  * @property {(line: string) => void} [onStdoutLine]
  * @property {(line: string) => void} [onStderrLine]
  */
@@ -31,18 +30,18 @@ const consumeLines = (buffer, chunk, onLine) => {
 
 /**
  * Execute an external binary using child_process.spawn.
- * Supports either inherited stdio or piped output with optional real-time line callbacks.
+ * Output is piped, with optional real-time line callbacks.
  * @param {string} binary
  * @param {string[]} [args]
  * @param {ExecCommandOptions} [options]
  * @returns {Promise<string>}
  */
 const execCommand = (binary, args = [], options = {}) => {
-  const { inheritStdio = false, onStdoutLine, onStderrLine } = options;
+  const { onStdoutLine, onStderrLine } = options;
 
   return new Promise((resolve, reject) => {
     const child = spawn(binary, args, {
-      stdio: inheritStdio ? 'inherit' : ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
 
@@ -51,19 +50,17 @@ const execCommand = (binary, args = [], options = {}) => {
     let stdoutLineBuffer = '';
     let stderrLineBuffer = '';
 
-    if (!inheritStdio) {
-      child.stdout?.on('data', (chunk) => {
-        const text = chunk.toString();
-        stdout += text;
-        stdoutLineBuffer = consumeLines(stdoutLineBuffer, text, onStdoutLine);
-      });
-
-      child.stderr?.on('data', (chunk) => {
-        const text = chunk.toString();
-        stderr += text;
-        stderrLineBuffer = consumeLines(stderrLineBuffer, text, onStderrLine);
-      });
-    }
+    // Decoding per stream keeps characters split across two chunks intact.
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (text) => {
+      stdout += text;
+      stdoutLineBuffer = consumeLines(stdoutLineBuffer, text, onStdoutLine);
+    });
+    child.stderr.on('data', (text) => {
+      stderr += text;
+      stderrLineBuffer = consumeLines(stderrLineBuffer, text, onStderrLine);
+    });
 
     child.on('error', (err) => {
       if (err.code === 'ENOENT') {

@@ -153,7 +153,7 @@ const detectAacEncoder = () => {
  * @returns {{
  *   sourceCodec: string,
  *   main: { mode: 'remux' | 'encode', outputCodec: string, audioArgs: string[] },
- *   compact: { outputCodec: 'aac', suffix: '.320k', audioArgs: string[] } | null,
+ *   compact: { outputCodec: 'aac', audioArgs: string[] } | null,
  * }}
  */
 const chooseAudioStrategy = (probe, options = {}) => {
@@ -166,7 +166,7 @@ const chooseAudioStrategy = (probe, options = {}) => {
 
   const main = codec === 'aac' || codec === 'alac' ? { mode: 'remux', outputCodec: codec, audioArgs: ['-c:a', 'copy'] } : { mode: 'encode', outputCodec: 'alac', audioArgs: ['-c:a', 'alac', '-sample_fmt', 's16p'] };
 
-  const compact = main.outputCodec === 'alac' ? { outputCodec: 'aac', suffix: '.320k', audioArgs: ['-c:a', aacEncoder, '-b:a', '320k'] } : null;
+  const compact = main.outputCodec === 'alac' ? { outputCodec: 'aac', audioArgs: ['-c:a', aacEncoder, '-b:a', '320k'] } : null;
 
   return { sourceCodec: codec, main, compact };
 };
@@ -314,7 +314,6 @@ const writeTagsToAudioFile = async (inputAudioFile, coverFile, metadata, outputA
 
 module.exports = {
   COMPACT_BITRATE_BPS,
-  DURATION_TOLERANCE_SEC,
   NoAudioStreamError,
   buildM4aArgs,
   buildMetadataArgs,

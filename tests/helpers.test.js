@@ -4,6 +4,7 @@ const { describe, it } = require('node:test');
 const { NoAudioStreamError, buildM4aArgs, buildMetadataArgs, chooseAudioStrategy } = require('../src/helpers/ffmpegHelper');
 const { resolveUniqueFilePairPaths, sanitizeFileName } = require('../src/helpers/fsHelper');
 const { getDurationDelta, msToReadableString, secToReadableString } = require('../src/helpers/mediaHelper');
+const { toPositiveNumber } = require('../src/helpers/textHelper');
 
 describe('fsHelper.sanitizeFileName', () => {
   it('strips invalid Windows filename characters and control chars', () => {
@@ -43,6 +44,16 @@ describe('fsHelper.sanitizeFileName', () => {
     assert.ok(mainPath.length <= 248);
     assert.ok(compactPath.length <= 248);
     assert.equal(mainPath.replace(/\.m4a$/, ''), compactPath.replace(/\.320k\.m4a$/, ''));
+  });
+});
+
+describe('textHelper.toPositiveNumber', () => {
+  it('converts numbers and numeric strings, and drops everything else', () => {
+    assert.equal(toPositiveNumber('2013'), 2013);
+    assert.equal(toPositiveNumber(1.5), 1.5);
+    for (const raw of [0, -1, '', undefined, null, 'abc', Number.POSITIVE_INFINITY]) {
+      assert.equal(toPositiveNumber(raw), undefined, String(raw));
+    }
   });
 });
 
@@ -102,7 +113,7 @@ describe('ffmpegHelper.chooseAudioStrategy & buildM4aArgs', () => {
     const strategy = chooseAudioStrategy({ streams: [{ codec_type: 'audio', codec_name: 'alac' }] });
     assert.equal(strategy.sourceCodec, 'alac');
     assert.deepEqual(strategy.main, { mode: 'remux', outputCodec: 'alac', audioArgs: ['-c:a', 'copy'] });
-    assert.deepEqual(strategy.compact, { outputCodec: 'aac', suffix: '.320k', audioArgs: ['-c:a', 'aac', '-b:a', '320k'] });
+    assert.deepEqual(strategy.compact, { outputCodec: 'aac', audioArgs: ['-c:a', 'aac', '-b:a', '320k'] });
 
     const mainArgs = buildM4aArgs({ input: 'in.m4a', output: 'out.m4a', audioArgs: strategy.main.audioArgs });
     assert.equal(mainArgs.includes('-b:a'), false);
@@ -113,7 +124,7 @@ describe('ffmpegHelper.chooseAudioStrategy & buildM4aArgs', () => {
       const strategy = chooseAudioStrategy({ streams: [{ codec_type: 'audio', codec_name: codec }] });
       assert.equal(strategy.sourceCodec, codec);
       assert.deepEqual(strategy.main, { mode: 'encode', outputCodec: 'alac', audioArgs: ['-c:a', 'alac', '-sample_fmt', 's16p'] });
-      assert.deepEqual(strategy.compact, { outputCodec: 'aac', suffix: '.320k', audioArgs: ['-c:a', 'aac', '-b:a', '320k'] });
+      assert.deepEqual(strategy.compact, { outputCodec: 'aac', audioArgs: ['-c:a', 'aac', '-b:a', '320k'] });
 
       const mainArgs = buildM4aArgs({ input: 'in.webm', output: 'out.m4a', audioArgs: strategy.main.audioArgs });
       assert.equal(mainArgs.includes('-b:a'), false);

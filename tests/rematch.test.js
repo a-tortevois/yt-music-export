@@ -8,10 +8,10 @@ const { runPipeline } = require('../src/core/pipeline');
 const { execCommand } = require('../src/helpers/processHelper');
 const { itunesService } = require('../src/services/itunesService');
 
-// The downloaded file lasts 2s: "Long" mismatches it, "Short" matches it.
+// The downloaded file lasts 2s: the "Long" entry mismatches it, the "Short" one matches it.
 const entries = [
-  { title: 'Long', artist: 'A', durationMs: 10_000, sourceId: '1', source: 'itunes' },
-  { title: 'Short', artist: 'A', durationMs: 2_000, sourceId: '2', source: 'itunes' },
+  { title: 'Song (Long)', artist: 'A', durationMs: 10_000, sourceId: '1', source: 'itunes' },
+  { title: 'Song (Short)', artist: 'A', durationMs: 2_000, sourceId: '2', source: 'itunes' },
 ];
 
 const runScenario = async ({ auto = false, onRematch }) => {
@@ -62,7 +62,7 @@ const runScenario = async ({ auto = false, onRematch }) => {
             async searchYoutubeCandidates() {
               return [{ id: 'iGd8YFtWvEE', url: 'u', durationSec: 2 }];
             },
-            async downloadAudioFromVideoId(_url, _artist, _title, { workDir }) {
+            async downloadAudioFromVideoId(_url, { workDir }) {
               calls.downloads += 1;
               const filePath = path.join(workDir, 'dl.m4a');
               await copyFile(fixture, filePath);
@@ -83,19 +83,19 @@ describe('iTunes re-match after a duration mismatch', () => {
     const { track, calls } = await runScenario({ onRematch: (ranked) => ({ action: 'select', item: ranked[0].result }) });
 
     assert.equal(track.status, 'succeeded');
-    assert.equal(calls.firstChoiceOfRematch, 'Short');
+    assert.equal(calls.firstChoiceOfRematch, 'Song (Short)');
     assert.equal(calls.downloads, 1);
     assert.equal(calls.mismatches, 1);
-    assert.equal(track.selectedMetadata.title, 'Short');
+    assert.equal(track.selectedMetadata.title, 'Song (Short)');
     assert.equal(track.durationCheck.delta.isMismatch, false);
-    assert.match(path.basename(track.producedFiles.audioFile), /^A - Short/);
+    assert.match(path.basename(track.producedFiles.audioFile), /^A - Song \(Short\)/);
   });
 
   it('keeps the current entry on back', async () => {
     const { track, calls } = await runScenario({ onRematch: () => ({ action: 'back' }) });
 
     assert.equal(calls.mismatches, 2);
-    assert.equal(track.selectedMetadata.title, 'Long');
+    assert.equal(track.selectedMetadata.title, 'Song (Long)');
     assert.equal(track.warnings.filter((w) => w.startsWith('Post-download')).length, 1);
   });
 

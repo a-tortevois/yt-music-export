@@ -11,6 +11,16 @@ const normalizeText = (val) =>
     .replace(WHITESPACE_RUN, ' ')
     .toLowerCase();
 
+/**
+ * @param {unknown} raw
+ * @returns {number | undefined} The number when finite and above 0
+ */
+const toPositiveNumber = (raw) => {
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : undefined;
+};
+
 module.exports = {
   normalizeText,
+  toPositiveNumber,
 };

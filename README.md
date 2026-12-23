@@ -1,6 +1,6 @@
 ## Prerequisites
 
-- [Node.js](https://nodejs.org/) >= 20 (also passed to `yt-dlp` via `--js-runtimes` to solve YouTube JS challenges)
+- [Node.js](https://nodejs.org/) >= 22 (also passed to `yt-dlp` via `--js-runtimes` to solve YouTube JS challenges)
 - [`ffmpeg`](https://ffmpeg.org/) & `ffprobe` installed and available in `PATH`
 - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (up-to-date release with EJS / `--js-runtimes` support) installed and available in `PATH`
 
@@ -28,6 +28,9 @@
 - Within an album, the same iTunes edition is preferred for every track.
 - If an Apple Music ID lookup returns nothing, the URL slug is searched; `--auto` never substitutes a different ID.
 - Duration differences are shown as candidate minus reference (`+6.0s` = longer). A mismatch above 2.5 s after download prompts you (or only warns with `--auto`): keep the file, search iTunes again with the file's duration as reference (no re-download), pick another video, or skip the track.
+- **Match estimate**: iTunes, Spotify and YouTube choices end with the duration difference and a 0-100% estimate, e.g. `4:08 (+0.3s vs. Spotify entry) - 98%`. It combines title (50), artist (30) and duration (20); `n/a` means nothing could be compared. Similarity is Sørensen-Dice on letter pairs, and a version word on one side only (live, remix, karaoke…) lowers it. Clearly wrong entries are listed last, and `--auto` rejects them and keeps the original metadata. The thresholds are at the top of `src/helpers/matchHelper.js`.
+- Ctrl+C or Esc in a prompt stops the whole run: the remaining tracks are reported as skipped. Use `[Pass]` to skip one track.
+- Rate limits and server errors from iTunes and Spotify are retried twice.
 - The final summary splits tracks into `succeeded`, `partial` (an expected file is missing), `skipped` and `failed`.
 
 Optional environment variables:

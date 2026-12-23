@@ -2,7 +2,7 @@ const { mkdir } = require('node:fs/promises');
 const path = require('node:path');
 
 const { COMPACT_BITRATE_BPS, chooseAudioStrategy, convertM4aFile, detectAacEncoder, probeMediaFile, validateMediaFile, validateProducedAudio, writeTagsToAudioFile } = require('../helpers/ffmpegHelper');
-const { publishUniqueFile, publishUniqueFilePair, safeRemove } = require('../helpers/fsHelper');
+const { publishUniqueFile, publishUniqueFilePair } = require('../helpers/fsHelper');
 const { buildOutputStem, toFfmpegMetadata } = require('./metadataMerge');
 
 /**
@@ -112,47 +112,44 @@ const produceAndPublishAudioOutputs = async ({ workDir, outputDir, stem, ffmpegT
     );
   }
 
-  try {
-    const settled = await Promise.allSettled(tasks);
-    const mainResult = settled[0];
-    const compactResult = strategy.compact ? settled[1] : null;
+  const settled = await Promise.allSettled(tasks);
+  const mainResult = settled[0];
+  const compactResult = strategy.compact ? settled[1] : null;
 
-    if (mainResult.status === 'rejected') {
-      errors.push(`M4A export failed: ${mainResult.reason?.message || String(mainResult.reason)}`);
-      return { audioFile: null, compactAudioFile: null, audioReport, errors, warnings };
-    }
-
-    warnings.push(...mainResult.value.warnings);
-
-    if (compactResult && compactResult.status === 'fulfilled') {
-      warnings.push(...compactResult.value.warnings);
-      const [publishedMain, publishedCompact] = await publishUniqueFilePair(
-        [
-          { sourceFile: mainResult.value.taggedPath, ext: '.m4a' },
-          { sourceFile: compactResult.value.taggedPath, ext: '.320k.m4a' },
-        ],
-        outputDir,
-        stem,
-      );
-      audioReport.main.file = publishedMain;
-      if (audioReport.compact) {
-        audioReport.compact.file = publishedCompact;
-      }
-      return { audioFile: publishedMain, compactAudioFile: publishedCompact, audioReport, errors, warnings };
-    }
-
-    const publishedMain = await publishUniqueFile(mainResult.value.taggedPath, outputDir, stem, '.m4a');
-    audioReport.main.file = publishedMain;
-
-    if (compactResult && compactResult.status === 'rejected') {
-      errors.push(`Compact AAC 320k export failed: ${compactResult.reason?.message || String(compactResult.reason)}`);
-    }
-
-    return { audioFile: publishedMain, compactAudioFile: null, audioReport, errors, warnings };
-  } finally {
-    await Promise.all([safeRemove(mainRaw), safeRemove(mainTagged), safeRemove(compactRaw), safeRemove(compactTagged)]);
+  if (mainResult.status === 'rejected') {
+    errors.push(`M4A export failed: ${mainResult.reason?.message || String(mainResult.reason)}`);
+    return { audioFile: null, compactAudioFile: null, audioReport, errors, warnings };
   }
+
+  warnings.push(...mainResult.value.warnings);
+
+  if (compactResult && compactResult.status === 'fulfilled') {
+    warnings.push(...compactResult.value.warnings);
+    const [publishedMain, publishedCompact] = await publishUniqueFilePair(
+      [
+        { sourceFile: mainResult.value.taggedPath, ext: '.m4a' },
+        { sourceFile: compactResult.value.taggedPath, ext: '.320k.m4a' },
+      ],
+      outputDir,
+      stem,
+    );
+    audioReport.main.file = publishedMain;
+    if (audioReport.compact) {
+      audioReport.compact.file = publishedCompact;
+    }
+    return { audioFile: publishedMain, compactAudioFile: publishedCompact, audioReport, errors, warnings };
+  }
+
+  const publishedMain = await publishUniqueFile(mainResult.value.taggedPath, outputDir, stem, '.m4a');
+  audioReport.main.file = publishedMain;
+
+  if (compactResult && compactResult.status === 'rejected') {
+    errors.push(`Compact AAC 320k export failed: ${compactResult.reason?.message || String(compactResult.reason)}`);
+  }
+
+  return { audioFile: publishedMain, compactAudioFile: null, audioReport, errors, warnings };
 };
+
 /**
  * Produce, validate, tag (M4A only), and publish `.m4a` (plus optional `.320k.m4a`) and/or `.mp4` outputs.
  * Status matrix:
@@ -178,7 +175,6 @@ const produceAndPublishAudioOutputs = async ({ workDir, outputDir, stem, ffmpegT
  *   videoFile: string | null,
  *   audio: AudioReport | null,
  *   status: TrackOutcomeStatus,
- *   partial: boolean,
  *   errors: string[],
  *   warnings: string[],
  * }>}
@@ -256,13 +252,11 @@ const publishTrackOutputs = async ({ workDir, outputDir, metadata, coverFile, ra
     videoFile,
     audio,
     status,
-    partial: status === 'partial',
     errors,
     warnings,
   };
 };
 
 module.exports = {
-  produceAndPublishAudioOutputs,
   publishTrackOutputs,
 };

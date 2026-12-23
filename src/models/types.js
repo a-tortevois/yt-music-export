@@ -77,8 +77,6 @@
  * @property {string} [sourceId]
  * @property {string} [collectionId] iTunes album edition
  * @property {string} [storefront]
- * @property {boolean} [isPlayable]
- * @property {string} [unavailableReason]
  */
 
 /**
@@ -122,6 +120,7 @@
  *   The provider fields are absent only for an invalid line of a file batch.
  * @property {TrackOutcomeStatus} status
  * @property {boolean} itunesMatched
+ * @property {number | null} matchScore Match estimate (0-100) of the selected iTunes / Spotify entry
  * @property {{ source?: MetadataSource, sourceId?: string, storefront?: string, title?: string, artist?: string, album?: string, durationMs?: number } | null} selectedMetadata
  * @property {{ id: string, url: string, title: string, channel: string, durationSec: number | null, isArtTrack?: boolean, preDownloadDelta?: DurationComparison } | null} selectedVideo
  * @property {{ expectedDurationMs: number | null, actualDurationSec: number | null, delta: DurationComparison | null }} durationCheck
@@ -138,6 +137,7 @@
  * @property {number} total
  * @property {TrackReport[]} tracks
  * @property {{ succeeded: TrackReport[], partial: TrackReport[], skipped: TrackReport[], failed: TrackReport[] }} summary
+ * @property {boolean} cancelled The user left a prompt: the remaining tracks were skipped
  * @property {FileSummary} [fileSummary] File batches only
  */
 

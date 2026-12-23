@@ -37,10 +37,7 @@ describe('network failures', () => {
   });
 
   it('falls back to the Spotify embed page when the playlist API returns 404', async (t) => {
-    if (!spotifyService.hasCredentials()) {
-      t.skip('needs src/services/spotify.secret.js');
-      return;
-    }
+    t.mock.method(spotifyService, 'hasCredentials', () => true);
     const embed = { props: { pageProps: { state: { data: { entity: { name: 'Mix', trackList: [{ uri: 'spotify:track:abc', title: 'T', subtitle: 'A', duration: 1000 }] } } } } } };
     t.mock.method(spotifyService, 'getAccessToken', async () => 'Bearer test');
     t.mock.method(globalThis, 'fetch', async (url) =>

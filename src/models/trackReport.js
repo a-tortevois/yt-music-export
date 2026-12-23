@@ -12,6 +12,7 @@ const createTrackReport = (overrides = {}) => ({
   input: {},
   status: 'failed',
   itunesMatched: false,
+  matchScore: null,
   selectedMetadata: null,
   selectedVideo: null,
   durationCheck: { expectedDurationMs: null, actualDurationSec: null, delta: null },

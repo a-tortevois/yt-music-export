@@ -106,7 +106,7 @@ describe('cli/prompts formatting', () => {
     assert.match(metaLine, /#01: Get Lucky - Daft Punk - RAM - 2013 - 4:08 \(difference unavailable vs\. source\)/);
 
     const ytLine = formatYoutubeCandidateTitle({ title: 'Get Lucky', channel: 'Daft Punk - Topic', durationSec: 224, isArtTrack: true, displayDelta: '+6.0s vs. iTunes entry' }, 0);
-    assert.equal(ytLine, '#01: [Art Track] Get Lucky - Daft Punk - Topic - 3:44 (+6.0s vs. iTunes entry)');
+    assert.equal(ytLine, '#01: [Art Track] Get Lucky - Daft Punk - Topic - 3:44 (+6.0s vs. iTunes entry) - n/a');
   });
 });
 

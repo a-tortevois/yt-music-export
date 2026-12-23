@@ -208,7 +208,7 @@ describe('integration: dynamic audio strategy & dual output with real ffmpeg', (
                   merged: { artist: 'Artist V', title: 'Video Track', album: '', warnings: [] },
                 };
               },
-              async downloadVideoFromVideoId(_url, _artist, _title, { workDir }) {
+              async downloadVideoFromVideoId(_url, { workDir }) {
                 const dest = path.join(workDir, 'dl.mp4');
                 await copyFile(mp4Fixture, dest);
                 return { filePath: dest, ytDlpMetadata: { artist: 'Artist V', title: 'Video Track', album: '', isArtTrack: true }, sourceFormatId: '137+140' };
@@ -305,7 +305,6 @@ describe('integration: dynamic audio strategy & dual output with real ffmpeg', (
       });
 
       assert.equal(res.status, 'partial');
-      assert.equal(res.partial, true);
       assert.ok(res.audioFile);
       assert.equal(res.compactAudioFile, null);
       assert.equal(res.audio.main.file, res.audioFile);
