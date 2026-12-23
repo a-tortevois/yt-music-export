@@ -1,5 +1,7 @@
 const { spawn } = require('node:child_process');
 
+const { ANY_LINE_BREAK } = require('./patterns');
+
 /**
  * @typedef {object} ExecCommandOptions
  * @property {boolean} [inheritStdio]
@@ -19,7 +21,7 @@ const consumeLines = (buffer, chunk, onLine) => {
     return '';
   }
   const combined = buffer + chunk;
-  const parts = combined.split(/\r\n|\n|\r/);
+  const parts = combined.split(ANY_LINE_BREAK);
   const remainder = parts.pop() ?? '';
   for (const line of parts) {
     onLine(line);

@@ -1,25 +1,15 @@
-const { DEFAULT_FETCH_TIMEOUT_MS, downloadCoverFromUrl: downloadCoverBuffer, getDurationDelta: computeDurationDelta } = require('../helpers/mediaHelper');
+const { SEARCH_LIMIT, rankByDuration } = require('../helpers/mediaHelper');
+const { createNetworkError, fetchWithTimeout, urlHasHostname } = require('../helpers/networkHelper');
+const { APPLE_HOSTNAME, APPLE_ID, ARTWORK_SIZE_SUFFIX, NUMERIC_ID, RELEASE_TYPE_SUFFIX, SLUG_SEPARATOR, STOREFRONT_CODE } = require('../helpers/patterns');
 
 const itunesApiBaseUrl = 'https://itunes.apple.com';
 
 /**
- * Create an Error marked as network/rate-limit so callers never confuse it with "no match found".
- * @param {string} message
- * @param {{ status?: number, isRateLimit?: boolean, cause?: unknown }} [meta]
- * @returns {Error & { isNetworkError: boolean, isRateLimit: boolean, status?: number }}
+ * Resolve a storefront code: explicit value, else `ITUNES_COUNTRY`, else FR.
+ * @param {string} [country]
+ * @returns {string}
  */
-const createNetworkError = (message, meta = {}) => {
-  const err = new Error(message);
-  err.isNetworkError = true;
-  err.isRateLimit = Boolean(meta.isRateLimit);
-  if (meta.status !== undefined) {
-    err.status = meta.status;
-  }
-  if (meta.cause !== undefined) {
-    err.cause = meta.cause;
-  }
-  return err;
-};
+const getStorefront = (country) => (country || process.env.ITUNES_COUNTRY || 'FR').trim().toUpperCase();
 
 /**
  * @typedef {import('../models/types').TrackMetadata} TrackMetadata
@@ -63,18 +53,7 @@ class ItunesService {
     if (!artworkUrl) {
       return null;
     }
-    return String(artworkUrl).replace(/\/\d+x\d+bb\.(jpg|jpeg|png)$/i, '/1000x1000bb.$1');
-  }
-
-  /**
-   * Compute duration delta between a candidate/actual duration (sec) and reference track duration (ms).
-   * @param {number | null | undefined} audioDurationSec
-   * @param {number | undefined} trackDurationMs
-   * @param {string} [referenceLabel]
-   * @returns {DurationComparison}
-   */
-  getDurationDelta(audioDurationSec, trackDurationMs, referenceLabel = '') {
-    return computeDurationDelta(audioDurationSec, trackDurationMs, referenceLabel);
+    return String(artworkUrl).replace(ARTWORK_SIZE_SUFFIX, '/1000x1000bb.$1');
   }
 
   /**
@@ -99,7 +78,7 @@ class ItunesService {
     const albumArtist = String(item.collectionArtistName || item.artistName || '').trim() || undefined;
     const album = String(item.collectionName || '').trim() || undefined;
     const genre = String(item.primaryGenreName || '').trim() || undefined;
-    const resolvedStorefront = (storefront || String(item.country || '').slice(0, 2) || process.env.ITUNES_COUNTRY || 'FR').trim().toUpperCase();
+    const resolvedStorefront = getStorefront(storefront || String(item.country || '').slice(0, 2));
 
     return {
       title: String(item.trackName || '').trim(),
@@ -129,18 +108,7 @@ class ItunesService {
    * @returns {Promise<*>}
    */
   async fetchItunesJson(url, contextLabel) {
-    let response;
-    try {
-      response = await fetch(url, {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-        },
-        signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS),
-      });
-    } catch (err) {
-      throw createNetworkError(`Network error while contacting iTunes (${contextLabel}): ${err?.message || String(err)}`, { cause: err });
-    }
+    const response = await fetchWithTimeout(url, { method: 'GET', headers: { Accept: 'application/json' } }, `Network error while contacting iTunes (${contextLabel})`);
 
     if (response.status === 403 || response.status === 429) {
       throw createNetworkError(`iTunes API rate limit reached (${response.status} ${response.statusText}). Please wait a moment and retry.`, {
@@ -171,7 +139,7 @@ class ItunesService {
       media: 'music',
       entity: 'song',
       country,
-      limit: '25',
+      limit: String(SEARCH_LIMIT),
     });
 
     console.log('ItunesService:searchForItem:', { query: term, country });
@@ -194,7 +162,7 @@ class ItunesService {
       throw new Error('At least one of track, artist, or album is required to search iTunes.');
     }
 
-    const country = (explicitCountry || process.env.ITUNES_COUNTRY || 'FR').trim().toUpperCase();
+    const country = getStorefront(explicitCountry);
     let data = await this.fetchSearch(primaryTerms.join(' '), country);
     let rawResults = Array.isArray(data.results) ? data.results.filter((item) => item.wrapperType === 'track' && item.kind === 'song') : [];
 
@@ -205,7 +173,7 @@ class ItunesService {
       rawResults = Array.isArray(data.results) ? data.results.filter((item) => item.wrapperType === 'track' && item.kind === 'song') : [];
     }
 
-    return rawResults.slice(0, 25).map((rawItem) => this.cleanItunesItem(rawItem, country));
+    return rawResults.slice(0, SEARCH_LIMIT).map((rawItem) => this.cleanItunesItem(rawItem, country));
   }
 
   /**
@@ -214,12 +182,7 @@ class ItunesService {
    * @returns {boolean}
    */
   isAppleMusicUrl(input) {
-    try {
-      const parsedUrl = new URL(String(input || '').trim());
-      return /(^|\.)(music|itunes)\.apple\.com$/i.test(parsedUrl.hostname);
-    } catch {
-      return false;
-    }
+    return urlHasHostname(input, APPLE_HOSTNAME);
   }
 
   /**
@@ -229,13 +192,13 @@ class ItunesService {
    */
   parseItunesUrl(input) {
     const trimmed = String(input || '').trim();
-    const defaultCountry = (process.env.ITUNES_COUNTRY || 'FR').trim().toUpperCase();
+    const defaultCountry = getStorefront();
 
     if (!trimmed) {
       throw new Error('Empty Apple Music / iTunes URL or ID.');
     }
 
-    const rawIdMatch = trimmed.match(/^(?:id)?(\d+)$/i);
+    const rawIdMatch = trimmed.match(APPLE_ID);
     if (rawIdMatch) {
       return { id: rawIdMatch[1], country: defaultCountry, resourceType: 'unknown' };
     }
@@ -247,19 +210,19 @@ class ItunesService {
       throw new Error(`Invalid Apple Music / iTunes URL or ID: "${trimmed}"`);
     }
 
-    if (!/(^|\.)(music|itunes)\.apple\.com$/i.test(parsedUrl.hostname)) {
+    if (!APPLE_HOSTNAME.test(parsedUrl.hostname)) {
       throw new Error(`Unsupported Apple Music / iTunes hostname: "${parsedUrl.hostname}"`);
     }
 
     const pathSegments = parsedUrl.pathname.split('/').filter(Boolean);
-    const country = pathSegments[0] && /^[a-z]{2}$/i.test(pathSegments[0]) ? pathSegments[0].toUpperCase() : defaultCountry;
+    const country = pathSegments[0] && STOREFRONT_CODE.test(pathSegments[0]) ? pathSegments[0].toUpperCase() : defaultCountry;
     const lowerSegments = pathSegments.map((seg) => seg.toLowerCase());
     const hasSongSegment = lowerSegments.includes('song');
     const hasAlbumSegment = lowerSegments.includes('album');
 
     let trailingId = '';
     for (let i = pathSegments.length - 1; i >= 0; i -= 1) {
-      const idMatch = pathSegments[i].match(/^(?:id)?(\d+)$/i);
+      const idMatch = pathSegments[i].match(APPLE_ID);
       if (idMatch) {
         trailingId = idMatch[1];
         break;
@@ -270,17 +233,17 @@ class ItunesService {
     const slugIndex = lowerSegments.findIndex((seg) => seg === 'song' || seg === 'album');
     const slug = slugIndex !== -1 ? pathSegments[slugIndex + 1] || '' : '';
     let searchHint = '';
-    if (slug && !/^(?:id)?\d+$/i.test(slug)) {
+    if (slug && !APPLE_ID.test(slug)) {
       try {
-        searchHint = decodeURIComponent(slug).replace(/-+/g, ' ').trim();
+        searchHint = decodeURIComponent(slug).replace(SLUG_SEPARATOR, ' ').trim();
       } catch {
-        searchHint = slug.replace(/-+/g, ' ').trim();
+        searchHint = slug.replace(SLUG_SEPARATOR, ' ').trim();
       }
     }
     const hint = searchHint ? { searchHint } : {};
 
     const trackIdParam = parsedUrl.searchParams.get('i');
-    if (trackIdParam && /^\d+$/.test(trackIdParam)) {
+    if (trackIdParam && NUMERIC_ID.test(trackIdParam)) {
       return {
         id: trackIdParam,
         country,
@@ -310,7 +273,7 @@ class ItunesService {
    */
   async lookupResource(urlOrId, options = {}) {
     const parsed = this.parseItunesUrl(urlOrId);
-    const country = (options.country || parsed.country || 'FR').trim().toUpperCase();
+    const country = getStorefront(options.country || parsed.country);
     const effectiveType = options.resourceType && options.resourceType !== 'unknown' ? options.resourceType : parsed.resourceType;
 
     const searchParams = new URLSearchParams({
@@ -350,17 +313,6 @@ class ItunesService {
   }
 
   /**
-   * Look up iTunes Store songs directly from an Apple Music / iTunes URL or track/album ID.
-   * @param {string} urlOrId
-   * @param {{ resourceType?: 'track' | 'album' | 'unknown', country?: string }} [options]
-   * @returns {Promise<TrackMetadata[]>}
-   */
-  async lookupByUrlOrId(urlOrId, options = {}) {
-    const resource = await this.lookupResource(urlOrId, options);
-    return resource.tracks;
-  }
-
-  /**
    * Rank iTunes candidates against an optional reference duration (in ms), preserving relevance order within buckets.
    * `preference` keeps an album on one edition: within a duration bucket, the already-chosen collection
    * comes first, then collections named like the source album.
@@ -373,7 +325,7 @@ class ItunesService {
   rankCandidates(results, referenceDurationMs = null, referenceLabel = 'source', preference = null) {
     const albumKey = (name) =>
       String(name || '')
-        .replace(/\s+-\s+(single|ep)$/i, '')
+        .replace(RELEASE_TYPE_SUFFIX, '')
         .trim()
         .toLowerCase();
     const editionRank = (result) => {
@@ -383,28 +335,11 @@ class ItunesService {
       return preference?.albumName && albumKey(result.album) === albumKey(preference.albumName) ? 1 : 2;
     };
 
-    return [...(results || [])]
-      .slice(0, 25)
-      .map((result, originalIndex) => {
-        const delta = this.getDurationDelta(result.durationMs / 1000, referenceDurationMs, referenceLabel);
-        const bucket = delta.deltaSec === null ? 1 : delta.isMismatch ? 2 : 0;
-        return { result, originalIndex, delta, bucket };
-      })
-      .sort((a, b) => a.bucket - b.bucket || editionRank(a.result) - editionRank(b.result) || a.originalIndex - b.originalIndex);
-  }
-
-  /**
-   * @param {string} coverFile
-   * @param {string | null} coverUrl
-   * @returns {Promise<string | null>}
-   */
-  async downloadCoverFromUrl(coverFile, coverUrl) {
-    return downloadCoverBuffer(coverFile, coverUrl);
+    return rankByDuration(results, referenceDurationMs, referenceLabel, (a, b) => editionRank(a) - editionRank(b));
   }
 }
 
 module.exports = {
   ItunesService,
-  createNetworkError,
   itunesService: ItunesService.getInstance(),
 };

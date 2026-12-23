@@ -4,6 +4,7 @@ const { createCliPromptAdapter } = require('./cli/prompts');
 const { runFileBatch } = require('./core/batch/fileBatch');
 const { runPipeline } = require('./core/pipeline');
 const { msToReadableString, secToReadableString } = require('./helpers/mediaHelper');
+const { WARN_PREFIX } = require('./helpers/patterns');
 
 /**
  * Print a structured summary separating succeeded, partial, skipped, and failed tracks,
@@ -45,7 +46,7 @@ const printBatchReport = (report) => {
 
     console.log(`  [${track.status.toUpperCase()}] #${track.index}${lineRef} ${label} | ${itunesState} | ${videoState}${audioStrategy}${refDur}${durationDelta} | Files: ${files}${reason}`);
     for (const warning of track.warnings) {
-      console.warn(`    [WARN] ${warning.replace(/^\[WARN\]\s*/, '')}`);
+      console.warn(`    [WARN] ${warning.replace(WARN_PREFIX, '')}`);
     }
   }
 

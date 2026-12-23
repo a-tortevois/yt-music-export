@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const { access, copyFile, mkdir, mkdtemp, rm, stat, writeFile } = require('node:fs/promises');
 const path = require('node:path');
 
-const WINDOWS_RESERVED_NAMES = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+const { INVALID_FILENAME_CHARS, TRAILING_DOTS_AND_SPACES, WHITESPACE_RUN, WINDOWS_RESERVED_NAMES } = require('./patterns');
 
 /**
  * @param {string} targetPath
@@ -65,9 +65,9 @@ const sanitizeFileName = (name) => {
   const cleaned = Array.from(String(name ?? ''))
     .filter((char) => char.charCodeAt(0) >= 32)
     .join('')
-    .replace(/[<>:"/\\|?*]/g, '_')
-    .replace(/\s+/g, ' ')
-    .replace(/[. ]+$/, '')
+    .replace(INVALID_FILENAME_CHARS, '_')
+    .replace(WHITESPACE_RUN, ' ')
+    .replace(TRAILING_DOTS_AND_SPACES, '')
     .trim();
 
   if (!cleaned || cleaned === '.' || cleaned === '..') {
@@ -98,11 +98,7 @@ const resolveUniqueFilePairPaths = async (outputDir, baseName, extensions, exist
   const pathBudget = Math.max(16, 248 - String(outputDir || '').length - longestExtLength - 8);
   const maxStemLength = Math.max(16, Math.min(180 - longestExtLength, pathBudget));
 
-  const truncatedBase =
-    cleanBase
-      .slice(0, maxStemLength)
-      .replace(/[. ]+$/, '')
-      .trim() || 'export';
+  const truncatedBase = cleanBase.slice(0, maxStemLength).replace(TRAILING_DOTS_AND_SPACES, '').trim() || 'export';
 
   let counter = 0;
   while (counter < 10_000) {
@@ -119,19 +115,6 @@ const resolveUniqueFilePairPaths = async (outputDir, baseName, extensions, exist
 };
 
 /**
- * Resolve a non-colliding destination path in `outputDir` using Windows-safe auto-increment (`Title (1).m4a`).
- * @param {string} outputDir
- * @param {string} baseName
- * @param {string} ext Including leading dot (e.g. '.m4a')
- * @param {(candidatePath: string) => Promise<boolean>} [existsFn]
- * @returns {Promise<string>}
- */
-const resolveUniqueFilePath = async (outputDir, baseName, ext, existsFn = isFileExists) => {
-  const [resolved] = await resolveUniqueFilePairPaths(outputDir, baseName, [ext], existsFn);
-  return resolved;
-};
-
-/**
  * Copy a validated file into `outputDir` without overwriting existing files.
  * @param {string} sourceFile
  * @param {string} outputDir
@@ -141,7 +124,7 @@ const resolveUniqueFilePath = async (outputDir, baseName, ext, existsFn = isFile
  */
 const publishUniqueFile = async (sourceFile, outputDir, baseName, ext) => {
   await mkdir(outputDir, { recursive: true });
-  const destination = await resolveUniqueFilePath(outputDir, baseName, ext);
+  const [destination] = await resolveUniqueFilePairPaths(outputDir, baseName, [ext]);
   await copyFile(sourceFile, destination, fs.constants.COPYFILE_EXCL);
   return destination;
 };
@@ -176,7 +159,6 @@ module.exports = {
   publishUniqueFile,
   publishUniqueFilePair,
   resolveUniqueFilePairPaths,
-  resolveUniqueFilePath,
   safeRemove,
   sanitizeFileName,
   writeFile: _writeFile,

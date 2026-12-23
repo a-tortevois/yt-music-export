@@ -1,4 +1,7 @@
+const { APPLE_ID, APPLE_PREFIX, BYTE_ORDER_MARK, HTTP_PROTOCOL, LINE_BREAK, SPOTIFY_BARE_ID, SPOTIFY_URI_SCHEME, YOUTUBE_PREFIX, YOUTUBE_VIDEO_ID } = require('../../helpers/patterns');
 const { itunesService } = require('../../services/itunesService');
+const { spotifyService } = require('../../services/spotifyService');
+const { ytdlService } = require('../../services/youtubeDownloadService');
 const { parseUrlInput } = require('../urlInput');
 
 /**
@@ -16,8 +19,8 @@ const PREFIXED_FORMS = 'spotify:track:<id>, spotify:album:<id>, spotify:playlist
  */
 const parseInputList = (text) =>
   String(text)
-    .replace(/^\uFEFF/, '')
-    .split(/\r?\n/)
+    .replace(BYTE_ORDER_MARK, '')
+    .split(LINE_BREAK)
     .map((raw, i) => ({ line: i + 1, raw: raw.trim() }))
     .filter(({ raw }) => raw && !raw.startsWith('#') && !raw.startsWith('//'));
 
@@ -34,13 +37,13 @@ const rejected = (reason, message) => ({ reason, message });
  */
 const parseInputLine = (raw) => {
   // Prefixed IDs first: `new URL()` would accept the prefix as a scheme.
-  const youtube = raw.match(/^youtube:(.*)$/i);
+  const youtube = raw.match(YOUTUBE_PREFIX);
   if (youtube) {
-    return /^[a-zA-Z0-9_-]{11}$/.test(youtube[1]) ? { request: { provider: 'youtube', resourceType: 'video', resourceId: youtube[1] } } : rejected('invalid_url', 'A youtube: entry needs an 11-character video ID.');
+    return YOUTUBE_VIDEO_ID.test(youtube[1]) ? { request: { provider: 'youtube', resourceType: 'video', resourceId: youtube[1] } } : rejected('invalid_url', 'A youtube: entry needs an 11-character video ID.');
   }
-  const apple = raw.match(/^apple:(track|album):(.*)$/i);
+  const apple = raw.match(APPLE_PREFIX);
   if (apple) {
-    if (!/^(?:id)?\d+$/i.test(apple[2])) {
+    if (!APPLE_ID.test(apple[2])) {
       return rejected('invalid_url', 'An apple: entry needs a numeric ID.');
     }
     const { id, country } = itunesService.parseItunesUrl(apple[2]);
@@ -48,21 +51,21 @@ const parseInputLine = (raw) => {
   }
 
   // YouTube (11 chars), Apple (numeric) and Spotify (15-30 chars) bare IDs are never guessed.
-  if (/^(?:id)?\d+$/i.test(raw) || /^[a-zA-Z0-9_-]{11}$/.test(raw) || /^[a-zA-Z0-9]{15,30}$/.test(raw)) {
+  if (APPLE_ID.test(raw) || YOUTUBE_VIDEO_ID.test(raw) || SPOTIFY_BARE_ID.test(raw)) {
     return rejected('ambiguous_identifier', `Bare IDs are not accepted; use one of: ${PREFIXED_FORMS}.`);
   }
 
-  if (!/^spotify:/i.test(raw)) {
+  if (!SPOTIFY_URI_SCHEME.test(raw)) {
     let url;
     try {
       url = new URL(raw);
     } catch {
       return rejected('invalid_url', 'Not a URL, URI or prefixed ID.');
     }
-    if (!/^https?:$/.test(url.protocol)) {
+    if (!HTTP_PROTOCOL.test(url.protocol)) {
       return rejected('invalid_url', 'Not a URL, URI or prefixed ID.');
     }
-    if (!/(^|\.)(open\.spotify\.com|youtube\.com|youtu\.be|music\.apple\.com|itunes\.apple\.com)$/i.test(url.hostname)) {
+    if (!spotifyService.isSpotifyUrl(raw) && !itunesService.isAppleMusicUrl(raw) && !ytdlService.isYoutubeUrl(raw)) {
       return rejected('unsupported_provider', `Unsupported site "${url.hostname}".`);
     }
   }

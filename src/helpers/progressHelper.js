@@ -4,6 +4,12 @@
  */
 
 /**
+ * @param {number} percent
+ * @returns {number} `percent` within 0-100, or 0 when not a number.
+ */
+const clampPercent = (percent) => Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
+
+/**
  * Create a lightweight, dependency-free terminal progress bar.
  * @param {string} initialLabel
  * @param {ProgressBarOptions} [options]
@@ -24,7 +30,7 @@ const createProgressBar = (initialLabel, options = {}) => {
    * @returns {string}
    */
   const formatLine = (percent, details = '') => {
-    const clamped = Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
+    const clamped = clampPercent(percent);
     const filled = Math.round((clamped / 100) * width);
     const empty = Math.max(0, width - filled);
     const bar = `${'█'.repeat(filled)}${'░'.repeat(empty)}`;
@@ -57,7 +63,7 @@ const createProgressBar = (initialLabel, options = {}) => {
     if (finished) {
       return;
     }
-    const clamped = Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
+    const clamped = clampPercent(percent);
     lastPercent = clamped;
 
     if (isTTY) {

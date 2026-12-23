@@ -13,17 +13,11 @@ const parseUrlInput = (rawUrl) => {
     throw new Error('Empty --url value.');
   }
 
-  if (spotifyService.isSpotifyPlaylistInput(trimmed)) {
-    const { playlistId } = spotifyService.parseSpotifyPlaylistUrl(trimmed);
-    return { provider: 'spotify', resourceType: 'playlist', resourceId: playlistId };
-  }
-  if (spotifyService.isSpotifyAlbumInput(trimmed)) {
-    const { albumId } = spotifyService.parseSpotifyAlbumUrl(trimmed);
-    return { provider: 'spotify', resourceType: 'album', resourceId: albumId };
-  }
-  if (spotifyService.isSpotifyTrackInput(trimmed) && /^spotify:track:|open\.spotify\.com/i.test(trimmed)) {
-    const { trackId } = spotifyService.parseSpotifyTrackUrl(trimmed);
-    return { provider: 'spotify', resourceType: 'track', resourceId: trackId };
+  if (spotifyService.isSpotifyUrl(trimmed)) {
+    const resourceType = /** @type {const} */ (['playlist', 'album', 'track']).find((type) => spotifyService.isSpotifyResource(trimmed, type));
+    if (resourceType) {
+      return { provider: 'spotify', resourceType, resourceId: spotifyService.parseSpotifyUrl(trimmed, resourceType).id };
+    }
   }
   if (itunesService.isAppleMusicUrl(trimmed)) {
     const parsed = itunesService.parseItunesUrl(trimmed);

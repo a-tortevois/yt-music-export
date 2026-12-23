@@ -1,9 +1,12 @@
 const https = require('node:https');
 
 const { writeFile } = require('./fsHelper');
+const { DEFAULT_FETCH_TIMEOUT_MS } = require('./networkHelper');
+const { HTTPS_URL } = require('./patterns');
 
 const DURATION_WARN_THRESHOLD_SEC = 2.5;
-const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+/** Maximum candidates returned by a text search and displayed to the user. */
+const SEARCH_LIMIT = 25;
 
 /**
  * Format milliseconds as `m:ss`, or `?:??` when unknown.
@@ -67,6 +70,25 @@ const getDurationDelta = (actualOrCandidateSec, referenceDurationMs, referenceLa
 };
 
 /**
+ * Rank metadata candidates against an optional reference duration (in ms): matching durations first,
+ * then unknown ones, then mismatches. Relevance order is preserved within a bucket, after `tieBreak`.
+ * @param {Array<{ durationMs?: number }>} results
+ * @param {number | null | undefined} referenceDurationMs
+ * @param {string} referenceLabel
+ * @param {(a: any, b: any) => number} [tieBreak]
+ * @returns {Array<{ result: any, originalIndex: number, delta: ReturnType<typeof getDurationDelta>, bucket: number }>}
+ */
+const rankByDuration = (results, referenceDurationMs, referenceLabel, tieBreak = () => 0) =>
+  [...(results || [])]
+    .slice(0, SEARCH_LIMIT)
+    .map((result, originalIndex) => {
+      const delta = getDurationDelta(result.durationMs / 1000, referenceDurationMs, referenceLabel);
+      const bucket = delta.deltaSec === null ? 1 : delta.isMismatch ? 2 : 0;
+      return { result, originalIndex, delta, bucket };
+    })
+    .sort((a, b) => a.bucket - b.bucket || tieBreak(a.result, b.result) || a.originalIndex - b.originalIndex);
+
+/**
  * Fetch binary buffer over HTTPS, resolving relative redirects and falling back to IPv4
  * if default dual-stack fails (e.g. broken IPv6 route to CDN).
  * @param {string} targetUrl
@@ -125,7 +147,7 @@ const downloadCoverFromUrl = async (coverFile, coverUrl) => {
     }
     buffer = Buffer.from(await response.arrayBuffer());
   } catch (err) {
-    if ((err?.name === 'TypeError' || err?.name === 'TimeoutError') && /^https:/i.test(coverUrl)) {
+    if ((err?.name === 'TypeError' || err?.name === 'TimeoutError') && HTTPS_URL.test(coverUrl)) {
       buffer = await fetchBufferHttps(coverUrl);
     } else {
       throw err;
@@ -138,11 +160,12 @@ const downloadCoverFromUrl = async (coverFile, coverUrl) => {
 };
 
 module.exports = {
-  DEFAULT_FETCH_TIMEOUT_MS,
   DURATION_WARN_THRESHOLD_SEC,
+  SEARCH_LIMIT,
   downloadCoverFromUrl,
   fetchBufferHttps,
   getDurationDelta,
   msToReadableString,
+  rankByDuration,
   secToReadableString,
 };

@@ -1,3 +1,4 @@
+const { createTrackReport } = require('../../models/trackReport');
 const { buildSummary, expandRequest, resolveDeps, runTracks } = require('../pipeline');
 const { parseInputLines } = require('./inputList');
 
@@ -27,20 +28,9 @@ const lineInput = (file, { line, raw, request }) => ({
  * @param {ParsedInputLine} entry
  * @param {'failed' | 'skipped'} status
  * @param {string} reason
- * @returns {Omit<TrackReport, 'index'>}
+ * @returns {TrackReport} Its `index` is set when the report is added.
  */
-const lineReport = (file, entry, status, reason) => ({
-  input: lineInput(file, entry),
-  status,
-  itunesMatched: false,
-  selectedMetadata: null,
-  selectedVideo: null,
-  durationCheck: { expectedDurationMs: null, actualDurationSec: null, delta: null },
-  audio: null,
-  producedFiles: { audioFile: null, compactAudioFile: null, videoFile: null },
-  warnings: [],
-  reason,
-});
+const lineReport = (file, entry, status, reason) => createTrackReport({ input: lineInput(file, entry), status, reason });
 
 /**
  * Run every line of a batch input list, in file order, through the standard pipeline.

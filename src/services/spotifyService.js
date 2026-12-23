@@ -5,28 +5,14 @@ try {
   spotifySecret = {};
 }
 const { clientId, clientSecret } = spotifySecret;
-const { DEFAULT_FETCH_TIMEOUT_MS, downloadCoverFromUrl: downloadCoverBuffer, getDurationDelta: computeDurationDelta } = require('../helpers/mediaHelper');
+const { SEARCH_LIMIT, rankByDuration } = require('../helpers/mediaHelper');
+const { createNetworkError, fetchWithTimeout, urlHasHostname } = require('../helpers/networkHelper');
+const { EMBED_NEXT_DATA, SPOTIFY_BARE_ID, SPOTIFY_HOSTNAME, SPOTIFY_ID, SPOTIFY_URI_SCHEME, spotifyPathPattern, spotifyUriPattern } = require('../helpers/patterns');
 
 const spotifyApiBaseUrl = 'https://api.spotify.com/v1';
 
-/**
- * Create an Error marked as network/rate-limit so callers never confuse it with "no match found".
- * @param {string} message
- * @param {{ status?: number, isRateLimit?: boolean, cause?: unknown }} [meta]
- * @returns {Error & { isNetworkError: boolean, isRateLimit: boolean, status?: number }}
- */
-const createSpotifyNetworkError = (message, meta = {}) => {
-  const err = new Error(message);
-  err.isNetworkError = true;
-  err.isRateLimit = Boolean(meta.isRateLimit);
-  if (meta.status !== undefined) {
-    err.status = meta.status;
-  }
-  if (meta.cause !== undefined) {
-    err.cause = meta.cause;
-  }
-  return err;
-};
+/** @returns {string} */
+const getMarket = () => (process.env.SPOTIFY_MARKET || process.env.ITUNES_COUNTRY || 'FR').trim().toUpperCase();
 
 /**
  * @typedef {import('../models/types').TrackMetadata} TrackMetadata
@@ -96,7 +82,7 @@ class SpotifyService {
     }
 
     const basicAuthHeader = `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}`;
-    const response = await fetch('https://accounts.spotify.com/api/token', {
+    const init = {
       method: 'POST',
       headers: {
         Authorization: basicAuthHeader,
@@ -104,8 +90,8 @@ class SpotifyService {
         Accept: 'application/json',
       },
       body: 'grant_type=client_credentials',
-      signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS),
-    });
+    };
+    const response = await fetchWithTimeout('https://accounts.spotify.com/api/token', init, 'Network error while refreshing the Spotify access token');
 
     if (!response.ok) {
       const errorBody = await response.text();
@@ -116,6 +102,14 @@ class SpotifyService {
     const expiresInMs = Number(data.expires_in || 3600) * 1000 - 10_000;
     this.spotifyCredentials.accessToken = `${data.token_type} ${data.access_token}`;
     this.spotifyCredentials.expirationDate = Date.now() + expiresInMs;
+  }
+
+  /**
+   * @private
+   * @returns {Promise<Record<string, string>>}
+   */
+  async getAuthHeaders() {
+    return { Authorization: await this.getAccessToken(), Accept: 'application/json' };
   }
 
   /**
@@ -159,229 +153,66 @@ class SpotifyService {
   }
 
   /**
-   * Check whether an input string looks like a Spotify album URL or URI.
+   * Check whether an input is a Spotify URI or `open.spotify.com` URL (bare IDs are not recognized).
    * @param {string} input
    * @returns {boolean}
    */
-  isSpotifyAlbumInput(input) {
+  isSpotifyUrl(input) {
     const trimmed = String(input || '').trim();
-    if (!trimmed) {
-      return false;
-    }
-    if (/^spotify:album:[a-zA-Z0-9]+$/i.test(trimmed)) {
-      return true;
-    }
-    try {
-      const parsedUrl = new URL(trimmed);
-      return /(^|\.)open\.spotify\.com$/i.test(parsedUrl.hostname) && /\/album\/[a-zA-Z0-9]+/i.test(parsedUrl.pathname);
-    } catch {
-      return false;
-    }
+    return SPOTIFY_URI_SCHEME.test(trimmed) || urlHasHostname(trimmed, SPOTIFY_HOSTNAME);
   }
 
   /**
-   * Parse a Spotify album URL, URI, or album ID into `{ albumId, canonicalUrl }`.
    * @param {string} input
-   * @returns {{ albumId: string, canonicalUrl: string }}
+   * @param {'track' | 'album' | 'playlist'} type
+   * @returns {boolean} Whether `input` is a Spotify URI or URL of this resource type.
    */
-  parseSpotifyAlbumUrl(input) {
+  isSpotifyResource(input, type) {
+    const trimmed = String(input || '').trim();
+    if (spotifyUriPattern(type).test(trimmed)) {
+      return true;
+    }
+    return urlHasHostname(trimmed, SPOTIFY_HOSTNAME) && spotifyPathPattern(type).test(new URL(trimmed).pathname);
+  }
+
+  /**
+   * Parse a Spotify URL, URI, or bare ID of one resource type.
+   * @param {string} input
+   * @param {'track' | 'album' | 'playlist'} type
+   * @returns {{ id: string, canonicalUrl: string }}
+   */
+  parseSpotifyUrl(input, type) {
     const trimmed = String(input || '').trim();
     if (!trimmed) {
-      throw new Error('Empty Spotify album URL or ID.');
+      throw new Error(`Empty Spotify ${type} URL or ID.`);
     }
+    const toResource = (id) => ({ id, canonicalUrl: `https://open.spotify.com/${type}/${id}` });
 
-    const uriMatch = trimmed.match(/^spotify:album:([a-zA-Z0-9]+)$/i);
+    const uriMatch = trimmed.match(spotifyUriPattern(type));
     if (uriMatch) {
-      return {
-        albumId: uriMatch[1],
-        canonicalUrl: `https://open.spotify.com/album/${uriMatch[1]}`,
-      };
+      return toResource(uriMatch[1]);
     }
-
-    if (/^[a-zA-Z0-9]{15,30}$/.test(trimmed)) {
-      return {
-        albumId: trimmed,
-        canonicalUrl: `https://open.spotify.com/album/${trimmed}`,
-      };
+    if (SPOTIFY_BARE_ID.test(trimmed)) {
+      return toResource(trimmed);
     }
 
     let parsedUrl;
     try {
       parsedUrl = new URL(trimmed);
     } catch {
-      throw new Error(`Invalid Spotify album URL or ID: "${trimmed}"`);
+      throw new Error(`Invalid Spotify ${type} URL or ID: "${trimmed}"`);
     }
-
-    if (!/(^|\.)open\.spotify\.com$/i.test(parsedUrl.hostname)) {
+    if (!SPOTIFY_HOSTNAME.test(parsedUrl.hostname)) {
       throw new Error(`Unsupported Spotify hostname: "${parsedUrl.hostname}"`);
     }
 
     const segments = parsedUrl.pathname.split('/').filter(Boolean);
-    const albumIndex = segments.findIndex((seg) => seg.toLowerCase() === 'album');
-    const albumId = albumIndex !== -1 ? segments[albumIndex + 1] : '';
-    if (!albumId || !/^[a-zA-Z0-9]+$/.test(albumId)) {
-      throw new Error(`Could not extract a Spotify album ID from URL: "${trimmed}"`);
+    const typeIndex = segments.findIndex((seg) => seg.toLowerCase() === type);
+    const id = typeIndex !== -1 ? segments[typeIndex + 1] : '';
+    if (!id || !SPOTIFY_ID.test(id)) {
+      throw new Error(`Could not extract a Spotify ${type} ID from URL: "${trimmed}"`);
     }
-
-    return {
-      albumId,
-      canonicalUrl: `https://open.spotify.com/album/${albumId}`,
-    };
-  }
-
-  /**
-   * Check whether an input string looks like a Spotify track URL, URI, or 22-char track ID.
-   * @param {string} input
-   * @returns {boolean}
-   */
-  isSpotifyTrackInput(input) {
-    const trimmed = String(input || '').trim();
-    if (!trimmed) {
-      return false;
-    }
-    if (/^spotify:track:[a-zA-Z0-9]+$/i.test(trimmed)) {
-      return true;
-    }
-    if (/^[a-zA-Z0-9]{22}$/.test(trimmed)) {
-      return true;
-    }
-    try {
-      const parsedUrl = new URL(trimmed);
-      return /(^|\.)open\.spotify\.com$/i.test(parsedUrl.hostname) && /\/track\/[a-zA-Z0-9]+/i.test(parsedUrl.pathname);
-    } catch {
-      return false;
-    }
-  }
-
-  /**
-   * Parse a Spotify track URL, URI, or track ID into `{ trackId, canonicalUrl }`.
-   * Supports:
-   * - `https://open.spotify.com/track/<id>?si=...`
-   * - `https://open.spotify.com/intl-fr/track/<id>`
-   * - `spotify:track:<id>`
-   * - `<id>`
-   * @param {string} input
-   * @returns {{ trackId: string, canonicalUrl: string }}
-   */
-  parseSpotifyTrackUrl(input) {
-    const trimmed = String(input || '').trim();
-    if (!trimmed) {
-      throw new Error('Empty Spotify track URL or ID.');
-    }
-
-    const uriMatch = trimmed.match(/^spotify:track:([a-zA-Z0-9]+)$/i);
-    if (uriMatch) {
-      return {
-        trackId: uriMatch[1],
-        canonicalUrl: `https://open.spotify.com/track/${uriMatch[1]}`,
-      };
-    }
-
-    if (/^[a-zA-Z0-9]{15,30}$/.test(trimmed)) {
-      return {
-        trackId: trimmed,
-        canonicalUrl: `https://open.spotify.com/track/${trimmed}`,
-      };
-    }
-
-    let parsedUrl;
-    try {
-      parsedUrl = new URL(trimmed);
-    } catch {
-      throw new Error(`Invalid Spotify track URL or ID: "${trimmed}"`);
-    }
-
-    if (!/(^|\.)open\.spotify\.com$/i.test(parsedUrl.hostname)) {
-      throw new Error(`Unsupported Spotify hostname: "${parsedUrl.hostname}"`);
-    }
-
-    const segments = parsedUrl.pathname.split('/').filter(Boolean);
-    const trackIndex = segments.findIndex((seg) => seg.toLowerCase() === 'track');
-    const trackId = trackIndex !== -1 ? segments[trackIndex + 1] : '';
-    if (!trackId || !/^[a-zA-Z0-9]+$/.test(trackId)) {
-      throw new Error(`Could not extract a Spotify track ID from URL: "${trimmed}"`);
-    }
-
-    return {
-      trackId,
-      canonicalUrl: `https://open.spotify.com/track/${trackId}`,
-    };
-  }
-
-  /**
-   * Check whether an input string looks like a Spotify playlist URL or URI.
-   * @param {string} input
-   * @returns {boolean}
-   */
-  isSpotifyPlaylistInput(input) {
-    const trimmed = String(input || '').trim();
-    if (!trimmed) {
-      return false;
-    }
-    if (/^spotify:playlist:[a-zA-Z0-9]+$/i.test(trimmed)) {
-      return true;
-    }
-    try {
-      const parsedUrl = new URL(trimmed);
-      return /(^|\.)open\.spotify\.com$/i.test(parsedUrl.hostname) && /\/playlist\/[a-zA-Z0-9]+/i.test(parsedUrl.pathname);
-    } catch {
-      return false;
-    }
-  }
-
-  /**
-   * Parse a Spotify playlist URL, URI, or playlist ID into `{ playlistId, canonicalUrl }`.
-   * Supports:
-   * - `https://open.spotify.com/playlist/<id>?si=...`
-   * - `https://open.spotify.com/intl-fr/playlist/<id>`
-   * - `spotify:playlist:<id>`
-   * - `<id>`
-   * @param {string} input
-   * @returns {{ playlistId: string, canonicalUrl: string }}
-   */
-  parseSpotifyPlaylistUrl(input) {
-    const trimmed = String(input || '').trim();
-    if (!trimmed) {
-      throw new Error('Empty Spotify playlist URL or ID.');
-    }
-
-    const uriMatch = trimmed.match(/^spotify:playlist:([a-zA-Z0-9]+)$/i);
-    if (uriMatch) {
-      return {
-        playlistId: uriMatch[1],
-        canonicalUrl: `https://open.spotify.com/playlist/${uriMatch[1]}`,
-      };
-    }
-
-    if (/^[a-zA-Z0-9]{15,30}$/.test(trimmed)) {
-      return {
-        playlistId: trimmed,
-        canonicalUrl: `https://open.spotify.com/playlist/${trimmed}`,
-      };
-    }
-
-    let parsedUrl;
-    try {
-      parsedUrl = new URL(trimmed);
-    } catch {
-      throw new Error(`Invalid Spotify playlist URL or ID: "${trimmed}"`);
-    }
-
-    if (!/(^|\.)open\.spotify\.com$/i.test(parsedUrl.hostname)) {
-      throw new Error(`Unsupported Spotify hostname: "${parsedUrl.hostname}"`);
-    }
-
-    const segments = parsedUrl.pathname.split('/').filter(Boolean);
-    const playlistIndex = segments.findIndex((seg) => seg.toLowerCase() === 'playlist');
-    const playlistId = playlistIndex !== -1 ? segments[playlistIndex + 1] : '';
-    if (!playlistId || !/^[a-zA-Z0-9]+$/.test(playlistId)) {
-      throw new Error(`Could not extract a Spotify playlist ID from URL: "${trimmed}"`);
-    }
-
-    return {
-      playlistId,
-      canonicalUrl: `https://open.spotify.com/playlist/${playlistId}`,
-    };
+    return toResource(id);
   }
 
   /**
@@ -408,26 +239,17 @@ class SpotifyService {
    * @returns {Promise<*>}
    */
   async fetchSpotifyJson(url, headers, contextLabel) {
-    let response;
-    try {
-      response = await fetch(url, {
-        method: 'GET',
-        headers,
-        signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS),
-      });
-    } catch (err) {
-      throw createSpotifyNetworkError(`Network error while contacting Spotify (${contextLabel}): ${err?.message || String(err)}`, { cause: err });
-    }
+    const response = await fetchWithTimeout(url, { method: 'GET', headers }, `Network error while contacting Spotify (${contextLabel})`);
 
     if (response.status === 429) {
-      throw createSpotifyNetworkError(`Spotify API rate limit reached (429) during ${contextLabel}. Please wait and retry.`, {
+      throw createNetworkError(`Spotify API rate limit reached (429) during ${contextLabel}. Please wait and retry.`, {
         status: response.status,
         isRateLimit: true,
       });
     }
     if (!response.ok) {
       const errorBody = await response.text().catch(() => '');
-      throw createSpotifyNetworkError(`Spotify API error during ${contextLabel} (${response.status} ${response.statusText}): ${errorBody}`, {
+      throw createNetworkError(`Spotify API error during ${contextLabel} (${response.status} ${response.statusText}): ${errorBody}`, {
         status: response.status,
       });
     }
@@ -443,14 +265,9 @@ class SpotifyService {
    */
   async fetchTrackOembedFallback(canonicalUrl) {
     const oembedUrl = `https://open.spotify.com/oembed?url=${encodeURIComponent(canonicalUrl)}`;
-    let response;
-    try {
-      response = await fetch(oembedUrl, { method: 'GET', headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS) });
-    } catch (err) {
-      throw createSpotifyNetworkError(`Spotify oEmbed network error: ${err?.message || String(err)}`, { cause: err });
-    }
+    const response = await fetchWithTimeout(oembedUrl, { method: 'GET', headers: { Accept: 'application/json' } }, 'Spotify oEmbed network error');
     if (!response.ok) {
-      throw createSpotifyNetworkError(`Spotify oEmbed lookup failed (${response.status} ${response.statusText}) and no Spotify API credentials are configured in src/services/spotify.secret.js`, { status: response.status });
+      throw createNetworkError(`Spotify oEmbed lookup failed (${response.status} ${response.statusText}) and no Spotify API credentials are configured in src/services/spotify.secret.js`, { status: response.status });
     }
     const data = await response.json();
     return {
@@ -479,7 +296,7 @@ class SpotifyService {
    * @returns {Promise<TrackMetadata & { id: string, spotifyUrl: string }>}
    */
   async getTrackByUrlOrId(urlOrId) {
-    const { trackId, canonicalUrl } = this.parseSpotifyTrackUrl(urlOrId);
+    const { id: trackId, canonicalUrl } = this.parseSpotifyUrl(urlOrId, 'track');
 
     if (!clientId || !clientSecret) {
       console.warn('[WARN] Spotify clientId/clientSecret not configured in src/services/spotify.secret.js. Falling back to limited Spotify oEmbed metadata.');
@@ -487,17 +304,8 @@ class SpotifyService {
       return { id: trackId, sourceId: trackId, ...fallback };
     }
 
-    const market = (process.env.SPOTIFY_MARKET || process.env.ITUNES_COUNTRY || 'FR').trim().toUpperCase();
-    const accessToken = await this.getAccessToken();
-    const data = await this.fetchSpotifyJson(
-      `${spotifyApiBaseUrl}/tracks/${trackId}?market=${encodeURIComponent(market)}`,
-      {
-        Authorization: accessToken,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      `track ${trackId}`,
-    );
+    const headers = await this.getAuthHeaders();
+    const data = await this.fetchSpotifyJson(`${spotifyApiBaseUrl}/tracks/${trackId}?market=${encodeURIComponent(getMarket())}`, headers, `track ${trackId}`);
 
     return {
       ...this.formatTrackResponse(data),
@@ -513,23 +321,17 @@ class SpotifyService {
    * @param {string} playlistId
    * @param {string} canonicalUrl
    * @param {string} [fallbackReason]
-   * @returns {Promise<{ id: string, name: string, owner: string, canonicalUrl: string, source: 'embed', fallbackReason: string, skippedCount: number, tracks: Array<SpotifyTags & { id: string, isrc: string, allArtists: string[], spotifyUrl: string }> }>}
+   * @returns {Promise<{ id: string, name: string, owner: string, canonicalUrl: string, source: 'embed', fallbackReason: string, skippedCount: number, tracks: Array<TrackMetadata & { id: string, spotifyUrl: string }> }>}
    */
   async fetchPlaylistEmbedFallback(playlistId, canonicalUrl, fallbackReason = '') {
     const embedUrl = `https://open.spotify.com/embed/playlist/${playlistId}`;
-    const response = await fetch(embedUrl, {
-      method: 'GET',
-      headers: {
-        Accept: 'text/html',
-      },
-      signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS),
-    });
+    const response = await fetchWithTimeout(embedUrl, { method: 'GET', headers: { Accept: 'text/html' } }, `Network error while fetching the Spotify playlist embed ${playlistId}`);
     if (!response.ok) {
       throw new Error(`Spotify playlist embed lookup failed (${response.status} ${response.statusText}) for playlist ${playlistId}`);
     }
 
     const html = await response.text();
-    const nextDataMatch = html.match(/<script\s+id="__NEXT_DATA__"\s+type="application\/json">([\s\S]*?)<\/script>/i);
+    const nextDataMatch = html.match(EMBED_NEXT_DATA);
     if (!nextDataMatch) {
       throw new Error(`Unable to parse Spotify playlist embed data for playlist ${playlistId}`);
     }
@@ -543,7 +345,7 @@ class SpotifyService {
 
     const mapped = trackList.map((entry) => {
       const uri = String(entry.uri || '');
-      const uriMatch = uri.match(/^spotify:track:([a-zA-Z0-9]+)$/i);
+      const uriMatch = uri.match(spotifyUriPattern('track'));
       const trackId = uriMatch ? uriMatch[1] : '';
       const rawDuration = Number(entry.duration);
       const durationMs = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : undefined;
@@ -601,7 +403,7 @@ class SpotifyService {
    * @returns {Promise<{ id: string, name: string, owner: string, canonicalUrl: string, source: 'api' | 'embed', fallbackReason: string, skippedCount: number, unavailableTracks: Array<{ index: number, title: string, reason: string }>, tracks: Array<TrackMetadata & { id: string, spotifyUrl: string }> }>}
    */
   async getPlaylistByUrlOrId(urlOrId) {
-    const { playlistId, canonicalUrl } = this.parseSpotifyPlaylistUrl(urlOrId);
+    const { id: playlistId, canonicalUrl } = this.parseSpotifyUrl(urlOrId, 'playlist');
 
     if (!clientId || !clientSecret) {
       const reason = 'missing clientId/clientSecret in src/services/spotify.secret.js';
@@ -609,39 +411,18 @@ class SpotifyService {
       return this.fetchPlaylistEmbedFallback(playlistId, canonicalUrl, reason);
     }
 
-    const market = (process.env.SPOTIFY_MARKET || process.env.ITUNES_COUNTRY || 'FR').trim().toUpperCase();
-    const accessToken = await this.getAccessToken();
-    const headers = {
-      Authorization: accessToken,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    };
+    const headers = await this.getAuthHeaders();
 
-    let initialResponse;
+    let playlistData;
     try {
-      initialResponse = await fetch(`${spotifyApiBaseUrl}/playlists/${playlistId}?market=${encodeURIComponent(market)}`, {
-        method: 'GET',
-        headers,
-        signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS),
-      });
+      playlistData = await this.fetchSpotifyJson(`${spotifyApiBaseUrl}/playlists/${playlistId}?market=${encodeURIComponent(getMarket())}`, headers, `playlist ${playlistId}`);
     } catch (err) {
-      throw createSpotifyNetworkError(`Network error while fetching Spotify playlist ${playlistId}: ${err?.message || String(err)}`, { cause: err });
-    }
-
-    if (!initialResponse.ok) {
-      if (initialResponse.status === 404 || initialResponse.status === 403) {
-        const reason = `Spotify API returned ${initialResponse.status}`;
-        console.warn(`[WARN] Spotify API returned ${initialResponse.status} for playlist ${playlistId} (common for editorial/algorithmic playlists). Falling back to Spotify embed data.`);
-        return this.fetchPlaylistEmbedFallback(playlistId, canonicalUrl, reason);
+      if (err.status !== 404 && err.status !== 403) {
+        throw err;
       }
-      const errorBody = await initialResponse.text().catch(() => '');
-      throw createSpotifyNetworkError(`Unable to fetch Spotify playlist ${playlistId} (${initialResponse.status} ${initialResponse.statusText}): ${errorBody}`, {
-        status: initialResponse.status,
-        isRateLimit: initialResponse.status === 429,
-      });
+      console.warn(`[WARN] Spotify API returned ${err.status} for playlist ${playlistId} (common for editorial/algorithmic playlists). Falling back to Spotify embed data.`);
+      return this.fetchPlaylistEmbedFallback(playlistId, canonicalUrl, `Spotify API returned ${err.status}`);
     }
-
-    const playlistData = await initialResponse.json();
     const tracks = [];
     const unavailableTracks = [];
     let skippedCount = 0;
@@ -701,13 +482,13 @@ class SpotifyService {
    * @returns {Promise<{ id: string, name: string, artist: string, canonicalUrl: string, unavailableTracks: Array<{ index: number, title: string, reason: string }>, tracks: Array<TrackMetadata & { id: string, spotifyUrl: string }> }>}
    */
   async getAlbumByUrlOrId(urlOrId) {
-    const { albumId, canonicalUrl } = this.parseSpotifyAlbumUrl(urlOrId);
+    const { id: albumId, canonicalUrl } = this.parseSpotifyUrl(urlOrId, 'album');
     if (!this.hasCredentials()) {
       throw new Error('Spotify albums require clientId/clientSecret in src/services/spotify.secret.js');
     }
 
-    const market = encodeURIComponent((process.env.SPOTIFY_MARKET || process.env.ITUNES_COUNTRY || 'FR').trim().toUpperCase());
-    const headers = { Authorization: await this.getAccessToken(), Accept: 'application/json' };
+    const market = encodeURIComponent(getMarket());
+    const headers = await this.getAuthHeaders();
 
     const album = await this.fetchSpotifyJson(`${spotifyApiBaseUrl}/albums/${albumId}?market=${market}`, headers, `album ${albumId}`);
 
@@ -789,39 +570,20 @@ class SpotifyService {
       throw new Error('At least one of track, artist, or album is required to search Spotify.');
     }
 
-    const market = (process.env.SPOTIFY_MARKET || process.env.ITUNES_COUNTRY || 'FR').trim().toUpperCase();
+    const market = getMarket();
     const searchParams = new URLSearchParams({
       q: queryParts.join(' '),
       type: 'track',
       market,
-      limit: '25',
+      limit: String(SEARCH_LIMIT),
     });
     console.log('SpotifyService:searchForItem:', { query: queryParts.join(' '), market });
 
-    const accessToken = await this.getAccessToken();
-    const data = await this.fetchSpotifyJson(
-      `${spotifyApiBaseUrl}/search?${searchParams.toString()}`,
-      {
-        Authorization: accessToken,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      'search',
-    );
+    const headers = await this.getAuthHeaders();
+    const data = await this.fetchSpotifyJson(`${spotifyApiBaseUrl}/search?${searchParams.toString()}`, headers, 'search');
 
     const items = data.tracks?.items || [];
-    return items.slice(0, 25).map((rawItem) => this.formatTrackResponse(rawItem));
-  }
-
-  /**
-   * Compute duration delta between a candidate/actual duration (sec) and reference duration (ms).
-   * @param {number | null | undefined} audioDurationSec
-   * @param {number | undefined} trackDurationMs
-   * @param {string} [referenceLabel]
-   * @returns {DurationComparison}
-   */
-  getDurationDelta(audioDurationSec, trackDurationMs, referenceLabel = '') {
-    return computeDurationDelta(audioDurationSec, trackDurationMs, referenceLabel);
+    return items.slice(0, SEARCH_LIMIT).map((rawItem) => this.formatTrackResponse(rawItem));
   }
 
   /**
@@ -832,28 +594,11 @@ class SpotifyService {
    * @returns {Array<{ result: TrackMetadata, originalIndex: number, delta: DurationComparison, bucket: number }>}
    */
   rankCandidates(results, referenceDurationMs = null, referenceLabel = 'source') {
-    return [...(results || [])]
-      .slice(0, 25)
-      .map((result, originalIndex) => {
-        const delta = this.getDurationDelta(result.durationMs / 1000, referenceDurationMs, referenceLabel);
-        const bucket = delta.deltaSec === null ? 1 : delta.isMismatch ? 2 : 0;
-        return { result, originalIndex, delta, bucket };
-      })
-      .sort((a, b) => a.bucket - b.bucket || a.originalIndex - b.originalIndex);
-  }
-
-  /**
-   * @param {string} coverFile
-   * @param {string | null} coverUrl
-   * @returns {Promise<string | null>}
-   */
-  async downloadCoverFromUrl(coverFile, coverUrl) {
-    return downloadCoverBuffer(coverFile, coverUrl);
+    return rankByDuration(results, referenceDurationMs, referenceLabel);
   }
 }
 
 module.exports = {
   SpotifyService,
-  createSpotifyNetworkError,
   spotifyService: SpotifyService.getInstance(),
 };

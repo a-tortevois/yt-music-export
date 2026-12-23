@@ -64,36 +64,36 @@ describe('itunesService URL parser and item mapping', () => {
 
 describe('spotifyService URL and URI parsers', () => {
   it('parses track URLs, URIs, and IDs', () => {
-    assert.deepEqual(spotifyService.parseSpotifyTrackUrl('https://open.spotify.com/intl-fr/track/2FO5Lkf564sF2vUzUqgmnU?si=abc'), {
-      trackId: '2FO5Lkf564sF2vUzUqgmnU',
+    assert.deepEqual(spotifyService.parseSpotifyUrl('https://open.spotify.com/intl-fr/track/2FO5Lkf564sF2vUzUqgmnU?si=abc', 'track'), {
+      id: '2FO5Lkf564sF2vUzUqgmnU',
       canonicalUrl: 'https://open.spotify.com/track/2FO5Lkf564sF2vUzUqgmnU',
     });
-    assert.deepEqual(spotifyService.parseSpotifyTrackUrl('spotify:track:2FO5Lkf564sF2vUzUqgmnU'), {
-      trackId: '2FO5Lkf564sF2vUzUqgmnU',
+    assert.deepEqual(spotifyService.parseSpotifyUrl('spotify:track:2FO5Lkf564sF2vUzUqgmnU', 'track'), {
+      id: '2FO5Lkf564sF2vUzUqgmnU',
       canonicalUrl: 'https://open.spotify.com/track/2FO5Lkf564sF2vUzUqgmnU',
     });
   });
 
   it('parses album URLs, URIs, and IDs', () => {
-    assert.deepEqual(spotifyService.parseSpotifyAlbumUrl('https://open.spotify.com/album/1twfdonAF1DI9JgJNBzkQH?si=xyz'), {
-      albumId: '1twfdonAF1DI9JgJNBzkQH',
+    assert.deepEqual(spotifyService.parseSpotifyUrl('https://open.spotify.com/album/1twfdonAF1DI9JgJNBzkQH?si=xyz', 'album'), {
+      id: '1twfdonAF1DI9JgJNBzkQH',
       canonicalUrl: 'https://open.spotify.com/album/1twfdonAF1DI9JgJNBzkQH',
     });
-    assert.deepEqual(spotifyService.parseSpotifyAlbumUrl('spotify:album:1twfdonAF1DI9JgJNBzkQH'), {
-      albumId: '1twfdonAF1DI9JgJNBzkQH',
+    assert.deepEqual(spotifyService.parseSpotifyUrl('spotify:album:1twfdonAF1DI9JgJNBzkQH', 'album'), {
+      id: '1twfdonAF1DI9JgJNBzkQH',
       canonicalUrl: 'https://open.spotify.com/album/1twfdonAF1DI9JgJNBzkQH',
     });
-    assert.equal(spotifyService.isSpotifyAlbumInput('https://open.spotify.com/album/1twfdonAF1DI9JgJNBzkQH'), true);
-    assert.equal(spotifyService.isSpotifyTrackInput('https://open.spotify.com/album/1twfdonAF1DI9JgJNBzkQH'), false);
+    assert.equal(spotifyService.isSpotifyResource('https://open.spotify.com/album/1twfdonAF1DI9JgJNBzkQH', 'album'), true);
+    assert.equal(spotifyService.isSpotifyResource('https://open.spotify.com/album/1twfdonAF1DI9JgJNBzkQH', 'track'), false);
   });
 
   it('parses playlist URLs, URIs, and IDs', () => {
-    assert.deepEqual(spotifyService.parseSpotifyPlaylistUrl('https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=xyz'), {
-      playlistId: '37i9dQZF1DXcBWIGoYBM5M',
+    assert.deepEqual(spotifyService.parseSpotifyUrl('https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=xyz', 'playlist'), {
+      id: '37i9dQZF1DXcBWIGoYBM5M',
       canonicalUrl: 'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M',
     });
-    assert.equal(spotifyService.isSpotifyPlaylistInput('spotify:playlist:37i9dQZF1DXcBWIGoYBM5M'), true);
-    assert.equal(spotifyService.isSpotifyTrackInput('spotify:playlist:37i9dQZF1DXcBWIGoYBM5M'), false);
+    assert.equal(spotifyService.isSpotifyResource('spotify:playlist:37i9dQZF1DXcBWIGoYBM5M', 'playlist'), true);
+    assert.equal(spotifyService.isSpotifyResource('spotify:playlist:37i9dQZF1DXcBWIGoYBM5M', 'track'), false);
   });
 
   it('preserves ISRC and allArtists on formatTrackResponse without inventing missing fields', () => {

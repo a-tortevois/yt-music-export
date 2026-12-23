@@ -222,13 +222,7 @@ const normalizeRequest = (input) => {
       if (!['trackId', 'albumId', 'playlistId'].includes(idSpec.key)) {
         throw new Error(`--spotify only allows --trackId, --albumId, or --playlistId (got --${idSpec.key}).`);
       }
-      if (idSpec.key === 'trackId') {
-        resourceId = spotifyService.parseSpotifyTrackUrl(idSpec.value).trackId;
-      } else if (idSpec.key === 'albumId') {
-        resourceId = spotifyService.parseSpotifyAlbumUrl(idSpec.value).albumId;
-      } else {
-        resourceId = spotifyService.parseSpotifyPlaylistUrl(idSpec.value).playlistId;
-      }
+      resourceId = spotifyService.parseSpotifyUrl(idSpec.value, idSpec.resourceType).id;
       resourceType = idSpec.resourceType;
     } else if (provider === 'apple') {
       if (!['trackId', 'albumId'].includes(idSpec.key)) {

@@ -3,16 +3,7 @@
  * @typedef {import('../helpers/ffmpegHelper').ffmpegMetadata} ffmpegMetadata
  */
 
-/**
- * Normalize whitespace/casing for conflict detection.
- * @param {string | undefined | null} val
- * @returns {string}
- */
-const normalizeText = (val) =>
-  String(val || '')
-    .trim()
-    .replace(/\s+/g, ' ')
-    .toLowerCase();
+const { normalizeText } = require('../helpers/textHelper');
 
 /**
  * Merge selected iTunes (or fallback) edition metadata with original input metadata and CLI overrides.

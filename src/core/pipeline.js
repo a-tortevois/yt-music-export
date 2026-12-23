@@ -1,8 +1,9 @@
 const path = require('node:path');
 
-const { getMediaDuration, validateMediaFile } = require('../helpers/ffmpegHelper');
+const { validateMediaFile } = require('../helpers/ffmpegHelper');
 const { createTempWorkspace, safeRemove, sanitizeFileName } = require('../helpers/fsHelper');
-const { getDurationDelta } = require('../helpers/mediaHelper');
+const { downloadCoverFromUrl, getDurationDelta } = require('../helpers/mediaHelper');
+const { createTrackReport } = require('../models/trackReport');
 const { itunesService } = require('../services/itunesService');
 const { spotifyService } = require('../services/spotifyService');
 const { ytdlService } = require('../services/youtubeDownloadService');
@@ -36,11 +37,11 @@ const defaultCacheRoot = path.join(__dirname, '../../.cache');
 
 /**
  * @typedef {object} PromptAdapter
- * @property {(ctx: { rankedCandidates: any[], hasSpotifyCredentials: boolean, error: Error | null }) => Promise<{ action: 'select', item: TrackMetadata } | { action: 'manual_url', urlOrId: string } | { action: 'retry' | 'spotify_fallback' | 'keep_original' | 'skip_track' }>} selectItunesMatch
+ * @property {(ctx: { rankedCandidates: any[], hasSpotifyCredentials: boolean, error: Error | null, allowBack?: boolean }) => Promise<{ action: 'select', item: TrackMetadata } | { action: 'manual_url', urlOrId: string } | { action: 'retry' | 'spotify_fallback' | 'back' | 'keep_original' | 'skip_track' }>} selectItunesMatch
  * @property {(currentQuery: { artist: string, title: string, album: string }, includeAlbum?: boolean) => Promise<{ artist: string, title: string, album: string }>} promptRefineQuery
  * @property {(ctx: { rankedCandidates: any[], error: Error | null, allowKeepOriginal?: boolean, allowReturn?: boolean }) => Promise<{ action: 'select', item: TrackMetadata } | { action: 'manual_url', urlOrId: string } | { action: 'retry' | 'back' | 'keep_original' | 'skip_track' }>} selectSpotifyTrack
  * @property {(ctx: { candidates: any[], error: Error | null }) => Promise<{ action: 'select', candidate: any } | { action: 'manual_video', videoIdOrUrl: string } | { action: 'retry' | 'spotify_isrc_fallback' | 'skip_track' }>} selectYoutubeCandidate
- * @property {(ctx: { delta: import('../models/types').DurationComparison }) => Promise<'continue' | 'reselect_video' | 'skip_track'>} handleDurationMismatch
+ * @property {(ctx: { delta: import('../models/types').DurationComparison, canRematch?: boolean }) => Promise<'continue' | 'rematch' | 'reselect_video' | 'skip_track'>} handleDurationMismatch
  * @property {(ctx: { errorMessage: string, hasSpotifyCoverFallback: boolean }) => Promise<'retry' | 'spotify_cover' | 'no_cover' | 'skip_track'>} handleCoverFailure
  * @property {(ctx: { invalidLines: import('../models/types').ParsedInputLine[], validCount: number }) => Promise<boolean>} confirmInvalidLines
  */
@@ -157,8 +158,10 @@ const resolveSpotifyInteractive = async ({ initialQuery, referenceDurationMs, re
 
 /**
  * Enrich an original track metadata entry via iTunes (Step 5), with Spotify fallback & Keep-original options.
+ * A re-match ranks candidates against `reference` instead of the source duration, and `allowBack`
+ * lets the user keep the current entry (`{ back: true }`).
  */
-const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront, overrides, auto, promptAdapter, itunesSvc, spotifySvc, editionPreference = null }) => {
+const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront, overrides, auto, promptAdapter, itunesSvc, spotifySvc, editionPreference = null, reference = null, allowBack = false }) => {
   const warnings = [];
   let spotifyTrackMeta = sourceMeta.source === 'spotify' ? sourceMeta : null;
   let spotifyCoverUrl = spotifyTrackMeta?.coverUrl || null;
@@ -201,8 +204,8 @@ const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront,
     title: overrides.title || sourceMeta.title || '',
     album: overrides.album || sourceMeta.album || '',
   };
-  const referenceDurationMs = sourceMeta.durationMs;
-  const referenceLabel = sourceMeta.source === 'spotify' ? 'Spotify entry' : sourceMeta.source === 'youtube' ? 'YouTube probe' : 'source';
+  const referenceDurationMs = reference?.durationMs ?? sourceMeta.durationMs;
+  const referenceLabel = reference?.label ?? (sourceMeta.source === 'spotify' ? 'Spotify entry' : sourceMeta.source === 'youtube' ? 'YouTube probe' : 'source');
 
   while (true) {
     let candidates = [];
@@ -234,6 +237,7 @@ const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront,
       rankedCandidates,
       hasSpotifyCredentials: spotifySvc.hasCredentials(),
       error: searchError,
+      allowBack,
     });
 
     if (decision.action === 'select') {
@@ -241,6 +245,9 @@ const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront,
     }
     if (decision.action === 'skip_track') {
       return skippedResult();
+    }
+    if (decision.action === 'back') {
+      return { back: true };
     }
     if (decision.action === 'keep_original') {
       return keepOriginalResult('iTunes enrichment skipped by user; using original metadata (not validated against Apple match).');
@@ -255,7 +262,7 @@ const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront,
         continue;
       }
       try {
-        const lookupTracks = await itunesSvc.lookupByUrlOrId(decision.urlOrId);
+        const lookupTracks = (await itunesSvc.lookupResource(decision.urlOrId)).tracks;
         if (lookupTracks.length === 0) {
           console.warn('[WARN] No songs found on iTunes for that URL/ID.');
           continue;
@@ -264,12 +271,15 @@ const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront,
           return matchedResult(lookupTracks[0], true);
         }
         const manualRanked = itunesSvc.rankCandidates(lookupTracks, referenceDurationMs, referenceLabel, editionPreference);
-        const subDecision = await promptAdapter.selectItunesMatch({ rankedCandidates: manualRanked, hasSpotifyCredentials: spotifySvc.hasCredentials(), error: null });
+        const subDecision = await promptAdapter.selectItunesMatch({ rankedCandidates: manualRanked, hasSpotifyCredentials: spotifySvc.hasCredentials(), error: null, allowBack });
         if (subDecision.action === 'select') {
           return matchedResult(subDecision.item, true);
         }
         if (subDecision.action === 'skip_track') {
           return skippedResult();
+        }
+        if (subDecision.action === 'back') {
+          return { back: true };
         }
       } catch (err) {
         console.warn(`[WARN] ${err?.message || err}`);
@@ -420,13 +430,13 @@ const resolveYoutubeCandidate = async ({ metadata, itunesMatched, auto, promptAd
 /**
  * Download cover artwork with Spotify cover fallback when iTunes artwork is unavailable or fails.
  */
-const downloadCoverWithFallback = async ({ workDir, primaryCoverUrl, spotifyCoverUrl, auto, promptAdapter, itunesSvc }) => {
+const downloadCoverWithFallback = async ({ workDir, primaryCoverUrl, spotifyCoverUrl, auto, promptAdapter }) => {
   const coverDest = path.join(workDir, 'cover.jpg');
   let currentUrl = primaryCoverUrl || spotifyCoverUrl || null;
 
   while (currentUrl) {
     try {
-      const downloaded = await itunesSvc.downloadCoverFromUrl(coverDest, currentUrl);
+      const downloaded = await downloadCoverFromUrl(coverDest, currentUrl);
       return { skipped: false, coverFile: downloaded };
     } catch (err) {
       const errorMessage = err?.message || String(err);
@@ -461,22 +471,27 @@ const downloadCoverWithFallback = async ({ workDir, primaryCoverUrl, spotifyCove
   return { skipped: false, coverFile: null };
 };
 /**
- * Download media, validate via ffprobe, handle duration mismatch re-selection, download cover, and publish files.
+ * Download media, validate via ffprobe, handle a duration mismatch (iTunes re-match or video re-selection),
+ * download cover, and publish files.
  */
 const downloadValidateAndPublish = async ({
   workDir,
   outputDir,
-  finalMetadata,
-  itunesMatched,
-  spotifyCoverUrl,
+  finalMetadata: initialMetadata,
+  itunesMatched: initialItunesMatched,
+  spotifyCoverUrl: initialSpotifyCoverUrl,
+  rematch = null,
   initialCandidate,
   video,
   videoOnly,
   auto,
   promptAdapter,
   report,
-  services: { itunesSvc, spotifySvc, ytdlSvc },
+  services: { spotifySvc, ytdlSvc },
 }) => {
+  let finalMetadata = initialMetadata;
+  let itunesMatched = initialItunesMatched;
+  let spotifyCoverUrl = initialSpotifyCoverUrl;
   let selectedCandidate = initialCandidate;
   let rawAudioFile = null;
   let rawVideoFile = null;
@@ -501,7 +516,6 @@ const downloadValidateAndPublish = async ({
       selectedCandidate = ytRes.candidate;
     }
 
-    const preDelta = getDurationDelta(selectedCandidate.durationSec, finalMetadata.durationMs, itunesMatched ? 'iTunes entry' : 'source');
     report.selectedVideo = {
       id: selectedCandidate.id,
       url: selectedCandidate.url,
@@ -509,7 +523,6 @@ const downloadValidateAndPublish = async ({
       channel: selectedCandidate.channel,
       durationSec: selectedCandidate.durationSec,
       isArtTrack: selectedCandidate.isArtTrack,
-      preDownloadDelta: preDelta,
     };
 
     await safeRemove(rawAudioFile);
@@ -540,26 +553,51 @@ const downloadValidateAndPublish = async ({
       throw new Error(`Downloaded media failed ffprobe validation: ${downloadedFile}`);
     }
 
-    const actualDurationSec = validation.durationSec ?? (await getMediaDuration(downloadedFile));
-    const postDelta = getDurationDelta(actualDurationSec, finalMetadata.durationMs, itunesMatched ? 'iTunes entry' : 'source');
-    report.durationCheck = { expectedDurationMs: finalMetadata.durationMs ?? null, actualDurationSec, delta: postDelta };
+    const actualDurationSec = /** @type {number} */ (validation.durationSec);
+    let action = null;
+    // Each re-match re-evaluates the same downloaded file against the new entry.
+    while (true) {
+      const referenceLabel = itunesMatched ? 'iTunes entry' : 'source';
+      report.selectedVideo.preDownloadDelta = getDurationDelta(selectedCandidate.durationSec, finalMetadata.durationMs, referenceLabel);
+      const postDelta = getDurationDelta(actualDurationSec, finalMetadata.durationMs, referenceLabel);
+      report.durationCheck = { expectedDurationMs: finalMetadata.durationMs ?? null, actualDurationSec, delta: postDelta };
+      if (!postDelta.isMismatch) {
+        break;
+      }
 
-    if (postDelta.isMismatch) {
       const warnMsg = `Post-download ffprobe duration mismatch (${postDelta.displayText})`;
       console.warn(`[WARN] ${warnMsg}`);
-      report.warnings.push(warnMsg);
-      if (!auto) {
-        const action = await promptAdapter.handleDurationMismatch({ delta: postDelta });
-        if (action === 'reselect_video') {
-          selectedCandidate = null;
-          continue;
-        }
-        if (action === 'skip_track') {
-          report.status = 'skipped';
-          report.reason = 'Skipped due to post-download duration mismatch.';
-          return report;
-        }
+      if (!report.warnings.includes(warnMsg)) {
+        report.warnings.push(warnMsg);
       }
+      if (auto) {
+        break;
+      }
+      action = await promptAdapter.handleDurationMismatch({ delta: postDelta, canRematch: Boolean(rematch) });
+      if (action !== 'rematch') {
+        break;
+      }
+
+      const result = await rematch(actualDurationSec);
+      if (result.action === 'skip') {
+        report.status = 'skipped';
+        report.reason = 'Skipped at metadata enrichment step.';
+        return report;
+      }
+      if (result.action === 'updated') {
+        ({ finalMetadata, itunesMatched } = result);
+        spotifyCoverUrl = result.spotifyCoverUrl || spotifyCoverUrl;
+      }
+    }
+
+    if (action === 'reselect_video') {
+      selectedCandidate = null;
+      continue;
+    }
+    if (action === 'skip_track') {
+      report.status = 'skipped';
+      report.reason = 'Skipped due to post-download duration mismatch.';
+      return report;
     }
     break;
   }
@@ -572,7 +610,6 @@ const downloadValidateAndPublish = async ({
       spotifyCoverUrl,
       auto,
       promptAdapter,
-      itunesSvc,
     });
     if (coverResult.skipped) {
       report.status = 'skipped';
@@ -620,6 +657,7 @@ const downloadValidateAndPublish = async ({
  *   services?: { itunesSvc?: typeof itunesService, spotifySvc?: typeof spotifyService, ytdlSvc?: typeof ytdlService },
  * }} params
  * @returns {Promise<TrackReport>}
+ * `editionPreference` is shared by the tracks of one album and receives the first matched collection.
  */
 const processTrackItem = async ({ index, request, sourceTrack, outputDir, promptAdapter, cacheRoot = defaultCacheRoot, services = {}, editionPreference = null }) => {
   const itunesSvc = services.itunesSvc || itunesService;
@@ -627,8 +665,7 @@ const processTrackItem = async ({ index, request, sourceTrack, outputDir, prompt
   const ytdlSvc = services.ytdlSvc || ytdlService;
   const { video, videoOnly, auto, overrides } = request.options;
 
-  /** @type {TrackReport} */
-  const report = {
+  const report = createTrackReport({
     index,
     input: {
       provider: request.provider,
@@ -637,16 +674,7 @@ const processTrackItem = async ({ index, request, sourceTrack, outputDir, prompt
       ...(sourceTrack?.sourceId ? { trackId: sourceTrack.sourceId } : {}),
       ...(request.storefront ? { storefront: request.storefront } : {}),
     },
-    status: 'failed',
-    itunesMatched: false,
-    selectedMetadata: null,
-    selectedVideo: null,
-    durationCheck: { expectedDurationMs: null, actualDurationSec: null, delta: null },
-    audio: null,
-    producedFiles: { audioFile: null, compactAudioFile: null, videoFile: null },
-    warnings: [],
-    reason: null,
-  };
+  });
 
   if (sourceTrack?.isPlayable === false) {
     report.status = 'skipped';
@@ -679,16 +707,21 @@ const processTrackItem = async ({ index, request, sourceTrack, outputDir, prompt
     let finalMetadata = mergeTrackMetadata(null, effectiveSourceMeta, overrides);
     let spotifyCoverUrl = effectiveSourceMeta.source === 'spotify' ? effectiveSourceMeta.coverUrl || null : null;
 
+    const enrichmentParams = { sourceMeta: effectiveSourceMeta, storefront: request.storefront, overrides, auto, promptAdapter, itunesSvc, spotifySvc };
+    // Whether this track chose the album edition that the following tracks prefer.
+    let pinnedEdition = false;
+    const pinEdition = (matched, metadata) => {
+      if (editionPreference && matched && (pinnedEdition || !editionPreference.collectionId)) {
+        editionPreference.collectionId = metadata.collectionId;
+        pinnedEdition = true;
+      }
+    };
+    const toSelectedMetadata = ({ source, sourceId, storefront, title, artist, album, durationMs }) => ({ source, sourceId, storefront, title, artist, album, durationMs });
+
     if (!videoOnly) {
       const enrichment = await resolveTrackEnrichment({
-        sourceMeta: effectiveSourceMeta,
+        ...enrichmentParams,
         isAlreadyItunes: request.provider === 'apple' && effectiveSourceMeta.source === 'itunes',
-        storefront: request.storefront,
-        overrides,
-        auto,
-        promptAdapter,
-        itunesSvc,
-        spotifySvc,
         editionPreference,
       });
 
@@ -701,26 +734,39 @@ const processTrackItem = async ({ index, request, sourceTrack, outputDir, prompt
       report.itunesMatched = enrichment.itunesMatched;
       finalMetadata = enrichment.enrichedMeta;
       // Pin the first matched iTunes collection so the rest of the album stays on that edition.
-      if (editionPreference && enrichment.itunesMatched && !editionPreference.collectionId) {
-        editionPreference.collectionId = finalMetadata.collectionId;
-      }
+      pinEdition(enrichment.itunesMatched, finalMetadata);
       spotifyCoverUrl = enrichment.spotifyCoverUrl;
     }
 
-    report.selectedMetadata = {
-      source: finalMetadata.source,
-      sourceId: finalMetadata.sourceId,
-      storefront: finalMetadata.storefront,
-      title: finalMetadata.title,
-      artist: finalMetadata.artist,
-      album: finalMetadata.album,
-      durationMs: finalMetadata.durationMs,
+    report.selectedMetadata = toSelectedMetadata(finalMetadata);
+
+    /** Search iTunes again, ranking entries against the duration of the downloaded file. */
+    const rematch = async (actualDurationSec) => {
+      const enrichment = await resolveTrackEnrichment({
+        ...enrichmentParams,
+        isAlreadyItunes: false,
+        reference: { durationMs: Math.round(actualDurationSec * 1000), label: 'downloaded file' },
+        allowBack: true,
+        // An edition pinned by this track is the one being questioned: do not rank it first.
+        editionPreference: pinnedEdition ? { ...editionPreference, collectionId: undefined } : editionPreference,
+      });
+      if (enrichment.back) {
+        return { action: 'back' };
+      }
+      if (enrichment.skipped) {
+        return { action: 'skip' };
+      }
+      report.warnings.push(...enrichment.warnings);
+      report.itunesMatched = enrichment.itunesMatched;
+      report.selectedMetadata = toSelectedMetadata(enrichment.enrichedMeta);
+      pinEdition(enrichment.itunesMatched, enrichment.enrichedMeta);
+      return { action: 'updated', finalMetadata: enrichment.enrichedMeta, itunesMatched: enrichment.itunesMatched, spotifyCoverUrl: enrichment.spotifyCoverUrl };
     };
 
     const initialCandidate = directVideoId
       ? {
           id: directVideoId,
-          url: ytdlSvc.normalizeVideoUrl(directVideoId),
+          url: ytdlSvc.parseYoutubeVideoUrl(directVideoId).canonicalUrl,
           title: directVideoProbe?.merged.title || finalMetadata.title || directVideoId,
           channel: directVideoProbe?.oembed.authorName || '',
           durationSec: directVideoProbe?.durationSec ?? null,
@@ -734,6 +780,7 @@ const processTrackItem = async ({ index, request, sourceTrack, outputDir, prompt
       finalMetadata,
       itunesMatched: report.itunesMatched,
       spotifyCoverUrl,
+      rematch: videoOnly ? null : rematch,
       initialCandidate,
       video,
       videoOnly,
@@ -794,19 +841,14 @@ const resolveAppleInput = async (request, itunesSvc) => {
  * @param {{ index: number, title: string, reason: string }} unavailable
  * @returns {TrackReport}
  */
-const unavailableReport = (request, unavailable) => ({
-  index: unavailable.index,
-  input: { provider: request.provider, resourceType: request.resourceType, resourceId: request.resourceId },
-  status: 'skipped',
-  itunesMatched: false,
-  selectedMetadata: { title: unavailable.title },
-  selectedVideo: null,
-  durationCheck: { expectedDurationMs: null, actualDurationSec: null, delta: null },
-  audio: null,
-  producedFiles: { audioFile: null, compactAudioFile: null, videoFile: null },
-  warnings: [],
-  reason: `Unavailable ${request.resourceType} entry (${unavailable.reason})`,
-});
+const unavailableReport = (request, unavailable) =>
+  createTrackReport({
+    index: unavailable.index,
+    input: { provider: request.provider, resourceType: request.resourceType, resourceId: request.resourceId },
+    status: 'skipped',
+    selectedMetadata: { title: unavailable.title },
+    reason: `Unavailable ${request.resourceType} entry (${unavailable.reason})`,
+  });
 
 /**
  * Fetch the tracks behind a normalized request (one track/video, or every entry of an album/playlist).

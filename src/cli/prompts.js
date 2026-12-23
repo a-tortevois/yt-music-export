@@ -23,36 +23,6 @@ const askOne = async (question, cancelMessage) => {
 };
 
 /**
- * Prompt user to edit/refine artist / title / album search terms.
- * @param {{ artist: string, title: string, album: string }} initial
- * @param {boolean} [includeAlbum]
- * @returns {Promise<{ artist: string, title: string, album: string }>}
- */
-const promptTrackQuery = async (initial, includeAlbum = true) => {
-  let cancelled = false;
-  const questions = [
-    { type: 'text', name: 'artist', message: 'Artist:', initial: initial.artist || '' },
-    { type: 'text', name: 'title', message: 'Track title:', initial: initial.title || '' },
-  ];
-  if (includeAlbum) {
-    questions.push({ type: 'text', name: 'album', message: 'Album (optional):', initial: initial.album || '' });
-  }
-  const answers = await prompts(questions, {
-    onCancel: () => {
-      cancelled = true;
-    },
-  });
-  if (cancelled) {
-    throw new Error('Query input was cancelled by user.');
-  }
-  return {
-    artist: String(answers.artist ?? initial.artist ?? '').trim(),
-    title: String(answers.title ?? initial.title ?? '').trim(),
-    album: includeAlbum ? String(answers.album ?? initial.album ?? '').trim() : initial.album || '',
-  };
-};
-
-/**
  * Format an iTunes/Spotify TrackMetadata candidate line with duration & delta display.
  * @param {import('../models/types').TrackMetadata} result
  * @param {import('../models/types').DurationComparison} delta
@@ -111,7 +81,7 @@ const createCliPromptAdapter = () => ({
   /**
    * Choose an iTunes entry, enter an Apple Music/iTunes URL or ID, refine search, switch to Spotify, keep original metadata, or skip track.
    */
-  async selectItunesMatch({ rankedCandidates, hasSpotifyCredentials, error }) {
+  async selectItunesMatch({ rankedCandidates, hasSpotifyCredentials, error, allowBack = false }) {
     const choices = rankedCandidates.map(({ result, delta }, index) => ({
       title: formatMetadataCandidateTitle(result, delta, index),
       value: { type: 'select', index },
@@ -123,6 +93,10 @@ const createCliPromptAdapter = () => ({
       choices.push({ title: '[Fallback] Switch to Spotify metadata...', value: { type: 'spotify_fallback' } });
     } else {
       choices.push({ title: '[Fallback] Enter a Spotify track URL / ID for metadata...', value: { type: 'spotify_fallback' } });
+    }
+
+    if (allowBack) {
+      choices.push({ title: '[Back] Keep current entry', value: { type: 'back' } });
     }
 
     choices.push({ title: '[Keep] Keep original metadata without iTunes enrichment', value: { type: 'keep_original' } }, { title: '[Pass] Skip this track', value: { type: 'skip_track' } });
@@ -156,8 +130,34 @@ const createCliPromptAdapter = () => ({
     return { action: selected.type };
   },
 
-  async promptRefineQuery(currentQuery, includeAlbum = true) {
-    return promptTrackQuery(currentQuery, includeAlbum);
+  /**
+   * Prompt user to edit/refine artist / title / album search terms.
+   * @param {{ artist: string, title: string, album: string }} initial
+   * @param {boolean} [includeAlbum]
+   * @returns {Promise<{ artist: string, title: string, album: string }>}
+   */
+  async promptRefineQuery(initial, includeAlbum = true) {
+    let cancelled = false;
+    const questions = [
+      { type: 'text', name: 'artist', message: 'Artist:', initial: initial.artist || '' },
+      { type: 'text', name: 'title', message: 'Track title:', initial: initial.title || '' },
+    ];
+    if (includeAlbum) {
+      questions.push({ type: 'text', name: 'album', message: 'Album (optional):', initial: initial.album || '' });
+    }
+    const answers = await prompts(questions, {
+      onCancel: () => {
+        cancelled = true;
+      },
+    });
+    if (cancelled) {
+      throw new Error('Query input was cancelled by user.');
+    }
+    return {
+      artist: String(answers.artist ?? initial.artist ?? '').trim(),
+      title: String(answers.title ?? initial.title ?? '').trim(),
+      album: includeAlbum ? String(answers.album ?? initial.album ?? '').trim() : initial.album || '',
+    };
   },
 
   /**
@@ -246,7 +246,8 @@ const createCliPromptAdapter = () => ({
   /**
    * Handle post-download ffprobe duration mismatch.
    */
-  async handleDurationMismatch({ delta }) {
+  async handleDurationMismatch({ delta, canRematch = false }) {
+    const rematchChoices = canRematch ? [{ title: "[Re-match] Search iTunes again using the file's duration", value: 'rematch' }] : [];
     return askOne(
       {
         type: 'select',
@@ -254,6 +255,7 @@ const createCliPromptAdapter = () => ({
         message: `Downloaded file duration mismatch (${delta.displayText}). Choose how to proceed:`,
         choices: [
           { title: '[Continue] Keep downloaded file and proceed with tagging/export', value: 'continue' },
+          ...rematchChoices,
           { title: '[Retry] Pick a different YouTube video', value: 'reselect_video' },
           { title: '[Pass] Skip this track', value: 'skip_track' },
         ],

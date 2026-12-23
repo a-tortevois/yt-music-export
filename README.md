@@ -27,7 +27,7 @@
 - Spotify albums require API credentials. Playlists can fall back to the public embed page (about 100 tracks, no ISRC).
 - Within an album, the same iTunes edition is preferred for every track.
 - If an Apple Music ID lookup returns nothing, the URL slug is searched; `--auto` never substitutes a different ID.
-- Duration differences are shown as candidate minus reference (`+6.0s` = longer). A mismatch above 2.5 s after download prompts you (or only warns with `--auto`).
+- Duration differences are shown as candidate minus reference (`+6.0s` = longer). A mismatch above 2.5 s after download prompts you (or only warns with `--auto`): keep the file, search iTunes again with the file's duration as reference (no re-download), pick another video, or skip the track.
 - The final summary splits tracks into `succeeded`, `partial` (an expected file is missing), `skipped` and `failed`.
 
 Optional environment variables:

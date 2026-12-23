@@ -2,9 +2,36 @@ const { mkdir, readFile, readdir } = require('node:fs/promises');
 const path = require('node:path');
 
 const { isFileExists, safeRemove, sanitizeFileName } = require('../helpers/fsHelper');
-const { DEFAULT_FETCH_TIMEOUT_MS, getDurationDelta } = require('../helpers/mediaHelper');
+const { SEARCH_LIMIT, getDurationDelta } = require('../helpers/mediaHelper');
+const { fetchWithTimeout, urlHasHostname } = require('../helpers/networkHelper');
+const {
+  ARTIST_DASH_TITLE,
+  BRACKETED_TITLE_NOISE,
+  LINE_BREAK,
+  TOPIC_CHANNEL,
+  TOPIC_SUFFIX,
+  TRAILING_TITLE_NOISE,
+  VEVO_SUFFIX,
+  WHITESPACE_RUN,
+  YOUTUBE_HOSTNAME,
+  YOUTUBE_URL_VIDEO_ID,
+  YOUTUBE_VIDEO_ID,
+  YOUTU_BE_HOSTNAME,
+  YTDLP_WARNING_LINE,
+} = require('../helpers/patterns');
 const { execCommand } = require('../helpers/processHelper');
 const { createProgressBar } = require('../helpers/progressHelper');
+const { normalizeText } = require('../helpers/textHelper');
+
+const youtubeBaseUrl = 'https://www.youtube.com';
+
+/**
+ * @param {string} videoId
+ * @returns {string}
+ */
+const toWatchUrl = (videoId) => `${youtubeBaseUrl}/watch?v=${videoId}`;
+
+const JS_RUNTIME_ARGS = ['--js-runtimes', 'deno', '--js-runtimes', `node:${process.execPath}`];
 
 /**
  * @typedef {object} ytMetadata
@@ -44,11 +71,11 @@ class YoutubeDownloadService {
    * @returns {Promise<Array<{ id: string, url: string, title: string, channel: string, durationSec: number | null, description: string, isArtTrack: boolean, viewCount: number }>>}
    */
   async runYoutubeSearch(searchSpec) {
-    const args = ['--flat-playlist', '--dump-json', '--no-warnings', '--js-runtimes', 'deno', '--js-runtimes', `node:${process.execPath}`, searchSpec];
+    const args = ['--flat-playlist', '--dump-json', '--no-warnings', ...JS_RUNTIME_ARGS, searchSpec];
     const stdout = await execCommand('yt-dlp', args);
     const entries = [];
 
-    for (const rawLine of stdout.split(/\r?\n/)) {
+    for (const rawLine of stdout.split(LINE_BREAK)) {
       const line = rawLine.trim();
       if (!line.startsWith('{')) {
         continue;
@@ -61,11 +88,11 @@ class YoutubeDownloadService {
         }
         const channel = String(entry.channel || entry.uploader || '').trim();
         const description = String(entry.description || '');
-        const isArtTrack = description.includes('Provided to YouTube by') || /\s-\sTopic$/i.test(channel);
+        const isArtTrack = description.includes('Provided to YouTube by') || TOPIC_CHANNEL.test(channel);
         const durationSec = Number.isFinite(Number(entry.duration)) && Number(entry.duration) > 0 ? Number(entry.duration) : null;
         entries.push({
           id,
-          url: String(entry.webpage_url || entry.url || `https://www.youtube.com/watch?v=${id}`),
+          url: String(entry.webpage_url || entry.url || toWatchUrl(id)),
           title: String(entry.title || '').trim(),
           channel,
           durationSec,
@@ -112,7 +139,7 @@ class YoutubeDownloadService {
     if (textQuery) {
       console.log(`-- Searching YouTube by metadata (${textQuery})`);
       searchTasks.push(
-        this.runYoutubeSearch(`ytsearch25:${textQuery}`).then(
+        this.runYoutubeSearch(`ytsearch${SEARCH_LIMIT}:${textQuery}`).then(
           (items) => ({ ok: true, items }),
           (err) => ({ ok: false, err }),
         ),
@@ -178,7 +205,7 @@ class YoutubeDownloadService {
       return a.originalIndex - b.originalIndex;
     });
 
-    return candidates.slice(0, 25);
+    return candidates.slice(0, SEARCH_LIMIT);
   }
 
   /**
@@ -187,12 +214,7 @@ class YoutubeDownloadService {
    * @returns {boolean}
    */
   isYoutubeUrl(input) {
-    try {
-      const parsed = new URL(String(input || '').trim());
-      return /(^|\.)(youtube\.com|youtu\.be)$/i.test(parsed.hostname);
-    } catch {
-      return false;
-    }
+    return urlHasHostname(input, YOUTUBE_HOSTNAME);
   }
 
   /**
@@ -206,10 +228,10 @@ class YoutubeDownloadService {
       throw new Error('No YouTube videoId or URL provided.');
     }
 
-    if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) {
+    if (YOUTUBE_VIDEO_ID.test(trimmed)) {
       return {
         videoId: trimmed,
-        canonicalUrl: `https://www.youtube.com/watch?v=${trimmed}`,
+        canonicalUrl: toWatchUrl(trimmed),
       };
     }
 
@@ -220,12 +242,12 @@ class YoutubeDownloadService {
       throw new Error(`Invalid YouTube video URL or ID: "${trimmed}"`);
     }
 
-    if (!/(^|\.)(youtube\.com|youtu\.be)$/i.test(parsedUrl.hostname)) {
+    if (!YOUTUBE_HOSTNAME.test(parsedUrl.hostname)) {
       throw new Error(`Unsupported YouTube hostname: "${parsedUrl.hostname}"`);
     }
 
     let videoId = '';
-    if (/youtu\.be$/i.test(parsedUrl.hostname)) {
+    if (YOUTU_BE_HOSTNAME.test(parsedUrl.hostname)) {
       videoId = parsedUrl.pathname.split('/').filter(Boolean)[0] || '';
     } else {
       videoId = parsedUrl.searchParams.get('v') || '';
@@ -238,23 +260,14 @@ class YoutubeDownloadService {
       }
     }
 
-    if (!videoId || !/^[a-zA-Z0-9_-]{6,20}$/.test(videoId)) {
+    if (!videoId || !YOUTUBE_URL_VIDEO_ID.test(videoId)) {
       throw new Error(`Could not extract a YouTube video ID from URL: "${trimmed}"`);
     }
 
     return {
       videoId,
-      canonicalUrl: `https://www.youtube.com/watch?v=${videoId}`,
+      canonicalUrl: toWatchUrl(videoId),
     };
-  }
-
-  /**
-   * Extract a YouTube video URL from a raw ID or full YouTube URL.
-   * @param {string} input
-   * @returns {string}
-   */
-  normalizeVideoUrl(input) {
-    return this.parseYoutubeVideoUrl(input).canonicalUrl;
   }
 
   /**
@@ -263,8 +276,8 @@ class YoutubeDownloadService {
    */
   cleanAuthorName(authorName) {
     return String(authorName || '')
-      .replace(/\s*-\s*Topic$/i, '')
-      .replace(/\s+VEVO$/i, '')
+      .replace(TOPIC_SUFFIX, '')
+      .replace(VEVO_SUFFIX, '')
       .trim();
   }
 
@@ -275,9 +288,9 @@ class YoutubeDownloadService {
    */
   cleanYoutubeTitle(rawTitle) {
     return String(rawTitle || '')
-      .replace(/\s*[[(](?:official\s*(?:music\s*)?(?:video|audio|lyric(?:s)?\s*video|visualizer)|clip\s*officiel|lyric(?:s)?|audio|hd|4k|hq|mv)[\])]/gi, '')
-      .replace(/\s+(?:official\s*(?:music\s*)?(?:video|audio)|clip\s*officiel)$/i, '')
-      .replace(/\s+/g, ' ')
+      .replace(BRACKETED_TITLE_NOISE, '')
+      .replace(TRAILING_TITLE_NOISE, '')
+      .replace(WHITESPACE_RUN, ' ')
       .trim();
   }
 
@@ -291,7 +304,7 @@ class YoutubeDownloadService {
     const cleanedTitle = this.cleanYoutubeTitle(rawTitle);
     const cleanedAuthor = this.cleanAuthorName(authorName);
 
-    const dashMatch = cleanedTitle.match(/^(.+?)\s+[-–—]\s+(.+)$/);
+    const dashMatch = cleanedTitle.match(ARTIST_DASH_TITLE);
     if (dashMatch) {
       return {
         rawTitle: String(rawTitle || ''),
@@ -317,20 +330,27 @@ class YoutubeDownloadService {
    * @returns {Promise<OembedMetadata>}
    */
   async getOembedMetadata(videoIdOrUrl) {
-    const videoUrl = this.normalizeVideoUrl(videoIdOrUrl);
-    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(videoUrl)}&format=json`;
+    const videoUrl = this.parseYoutubeVideoUrl(videoIdOrUrl).canonicalUrl;
+    const oembedUrl = `${youtubeBaseUrl}/oembed?url=${encodeURIComponent(videoUrl)}&format=json`;
 
-    const response = await fetch(oembedUrl, { method: 'GET', signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS) });
+    const emptyMetadata = { rawTitle: '', authorName: '', artist: '', title: '', album: '' };
+    let response;
+    try {
+      response = await fetchWithTimeout(oembedUrl, { method: 'GET' }, 'YouTube oEmbed network error');
+    } catch (err) {
+      console.warn(`[WARN] ${err.message}. Continuing with yt-dlp.`);
+      return emptyMetadata;
+    }
     if (response.status === 404 || response.status === 400) {
       throw new Error(`YouTube video not found or invalid URL (${response.status}): ${videoUrl}`);
     }
     if (response.status === 401 || response.status === 403) {
       console.warn(`[WARN] YouTube oEmbed unavailable (${response.status} - embedding may be disabled). Falling back to yt-dlp metadata.`);
-      return { rawTitle: '', authorName: '', artist: '', title: '', album: '' };
+      return emptyMetadata;
     }
     if (!response.ok) {
       console.warn(`[WARN] YouTube oEmbed request failed (${response.status} ${response.statusText}). Continuing with yt-dlp.`);
-      return { rawTitle: '', authorName: '', artist: '', title: '', album: '' };
+      return emptyMetadata;
     }
 
     const data = await response.json();
@@ -355,7 +375,7 @@ class YoutubeDownloadService {
 
     if ((!title || !artist || !album) && isArtTrack) {
       const lines = ytInfoJson.description
-        .split(/\r?\n/)
+        .split(LINE_BREAK)
         .map((line) => line.trim())
         .filter(Boolean);
       const trackLineIndex = lines.findIndex((line) => line.includes('·'));
@@ -388,12 +408,6 @@ class YoutubeDownloadService {
    * @returns {{ artist: string, title: string, album: string, warnings: string[] }}
    */
   mergeMetadata(userMeta = {}, oembedMeta = {}, ytDlpMeta = {}) {
-    const normalize = (val) =>
-      String(val || '')
-        .trim()
-        .replace(/\s+/g, ' ')
-        .toLowerCase();
-
     const warnings = [];
     const resolved = { artist: '', title: '', album: '' };
 
@@ -412,7 +426,7 @@ class YoutubeDownloadService {
       const winner = layers[0];
       resolved[field] = winner.value;
 
-      const uniqueNormalized = new Set(layers.map((layer) => normalize(layer.value)));
+      const uniqueNormalized = new Set(layers.map((layer) => normalizeText(layer.value)));
       if (uniqueNormalized.size > 1) {
         const details = layers.map((layer) => `${layer.source}="${layer.value}"`).join(' vs ');
         const warning = `[WARN] Metadata mismatch for "${field}": ${details} -> keeping "${winner.value}" (from ${winner.source})`;
@@ -432,17 +446,7 @@ class YoutubeDownloadService {
    */
   async runYtDlp(args) {
     const progressPrefix = '__YTDLP_PROGRESS__:';
-    const ytDlpArgs = [
-      '--newline',
-      '--progress',
-      '--progress-template',
-      `download:${progressPrefix}%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.ext)s`,
-      '--js-runtimes',
-      'deno',
-      '--js-runtimes',
-      `node:${process.execPath}`,
-      ...args,
-    ];
+    const ytDlpArgs = ['--newline', '--progress', '--progress-template', `download:${progressPrefix}%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.ext)s`, ...JS_RUNTIME_ARGS, ...args];
 
     let progressBar = createProgressBar('Downloading');
     let lastExt = '';
@@ -488,7 +492,7 @@ class YoutubeDownloadService {
         },
         onStderrLine: (line) => {
           const trimmed = line.trim();
-          if (trimmed && /^warning:/i.test(trimmed)) {
+          if (trimmed && YTDLP_WARNING_LINE.test(trimmed)) {
             progressBar.clearLine();
             console.warn(trimmed);
           }
@@ -514,7 +518,7 @@ class YoutubeDownloadService {
 
     let ytInfo = null;
     try {
-      const args = ['--no-playlist', '--dump-single-json', '--skip-download', '--no-warnings', '--js-runtimes', 'deno', '--js-runtimes', `node:${process.execPath}`, canonicalUrl];
+      const args = ['--no-playlist', '--dump-single-json', '--skip-download', '--no-warnings', ...JS_RUNTIME_ARGS, canonicalUrl];
       const stdout = await execCommand('yt-dlp', args);
       ytInfo = JSON.parse(stdout);
     } catch (err) {
@@ -615,6 +619,27 @@ class YoutubeDownloadService {
   }
 
   /**
+   * Validate the request, create `workDir` and clear stale files before a download.
+   * @private
+   * @param {string} videoIdOrUrl
+   * @param {{ artist: string, title: string, workDir?: string, suffix: string, fallbackName: string }} params
+   * @returns {Promise<{ videoUrl: string, workDir: string, prefix: string, outputTemplate: string }>}
+   */
+  async prepareDownload(videoIdOrUrl, { artist, title, workDir, suffix, fallbackName }) {
+    const videoUrl = this.parseYoutubeVideoUrl(videoIdOrUrl).canonicalUrl;
+    if (!workDir) {
+      throw new Error('A workDir is required to download media.');
+    }
+    await mkdir(workDir, { recursive: true });
+
+    const baseName = sanitizeFileName(`${artist}_${title}`) || fallbackName;
+    const prefix = `${baseName}.${suffix}.`;
+    await this.cleanupPrefix(workDir, prefix);
+
+    return { videoUrl, workDir, prefix, outputTemplate: path.join(workDir, `${prefix}%(ext)s`) };
+  }
+
+  /**
    * Download the highest quality audio stream available into `workDir` (raw container/codec, no conversion).
    * Also extracts structured metadata and `sourceFormatId` via --write-info-json in a single yt-dlp run.
    * @param {string} videoIdOrUrl
@@ -624,25 +649,14 @@ class YoutubeDownloadService {
    * @returns {Promise<{ filePath: string, ytDlpMetadata: ytMetadata, sourceFormatId: string | null }>}
    */
   async downloadAudioFromVideoId(videoIdOrUrl, artist = '', title = '', options = {}) {
-    const videoUrl = this.normalizeVideoUrl(videoIdOrUrl);
-    const { workDir } = options;
-    if (!workDir) {
-      throw new Error('A workDir is required to download media.');
-    }
-    await mkdir(workDir, { recursive: true });
-
-    const baseName = sanitizeFileName(`${artist}_${title}`) || 'audio_download';
-    const rawPrefix = `${baseName}.raw.`;
-    await this.cleanupPrefix(workDir, rawPrefix);
-
-    const outputTemplate = path.join(workDir, `${rawPrefix}%(ext)s`);
+    const { videoUrl, workDir, prefix, outputTemplate } = await this.prepareDownload(videoIdOrUrl, { artist, title, workDir: options.workDir, suffix: 'raw', fallbackName: 'audio_download' });
     const args = ['--no-playlist', '--write-info-json', '-f', 'bestaudio/best', '-o', outputTemplate, videoUrl];
 
     console.log(`-- Downloading best quality audio from YouTube via yt-dlp (${videoUrl})`);
     await this.runYtDlp(args);
 
-    const { metadata: ytDlpMetadata, formatId: sourceFormatId } = await this.readAndCleanupInfoJson(workDir, rawPrefix);
-    const downloadedRawFile = await this.findDownloadedFile(workDir, rawPrefix);
+    const { metadata: ytDlpMetadata, formatId: sourceFormatId } = await this.readAndCleanupInfoJson(workDir, prefix);
+    const downloadedRawFile = await this.findDownloadedFile(workDir, prefix);
 
     return { filePath: downloadedRawFile, ytDlpMetadata, sourceFormatId };
   }
@@ -657,19 +671,8 @@ class YoutubeDownloadService {
    * @returns {Promise<{ filePath: string, ytDlpMetadata: ytMetadata, sourceFormatId: string | null }>}
    */
   async downloadVideoFromVideoId(videoIdOrUrl, artist = '', title = '', options = {}) {
-    const videoUrl = this.normalizeVideoUrl(videoIdOrUrl);
-    const { workDir } = options;
-    if (!workDir) {
-      throw new Error('A workDir is required to download media.');
-    }
-    await mkdir(workDir, { recursive: true });
-
-    const baseName = sanitizeFileName(`${artist}_${title}`) || 'video_download';
-    const videoPrefix = `${baseName}.rawvideo.`;
-    await this.cleanupPrefix(workDir, videoPrefix);
-
-    const outputTemplate = path.join(workDir, `${videoPrefix}%(ext)s`);
-    const expectedVideoFile = path.join(workDir, `${videoPrefix}mp4`);
+    const { videoUrl, workDir, prefix, outputTemplate } = await this.prepareDownload(videoIdOrUrl, { artist, title, workDir: options.workDir, suffix: 'rawvideo', fallbackName: 'video_download' });
+    const expectedVideoFile = path.join(workDir, `${prefix}mp4`);
 
     const args = [
       '--no-playlist',
@@ -686,8 +689,8 @@ class YoutubeDownloadService {
     console.log(`-- Downloading best quality video from YouTube via yt-dlp (${videoUrl})`);
     await this.runYtDlp(args);
 
-    const { metadata: ytDlpMetadata, formatId: sourceFormatId } = await this.readAndCleanupInfoJson(workDir, videoPrefix);
-    const filePath = (await isFileExists(expectedVideoFile)) ? expectedVideoFile : await this.findDownloadedFile(workDir, videoPrefix);
+    const { metadata: ytDlpMetadata, formatId: sourceFormatId } = await this.readAndCleanupInfoJson(workDir, prefix);
+    const filePath = (await isFileExists(expectedVideoFile)) ? expectedVideoFile : await this.findDownloadedFile(workDir, prefix);
 
     return { filePath, ytDlpMetadata, sourceFormatId };
   }

@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const { describe, it } = require('node:test');
 
 const { NoAudioStreamError, buildM4aArgs, buildMetadataArgs, chooseAudioStrategy } = require('../src/helpers/ffmpegHelper');
-const { resolveUniqueFilePairPaths, resolveUniqueFilePath, sanitizeFileName } = require('../src/helpers/fsHelper');
+const { resolveUniqueFilePairPaths, sanitizeFileName } = require('../src/helpers/fsHelper');
 const { getDurationDelta, msToReadableString, secToReadableString } = require('../src/helpers/mediaHelper');
 
 describe('fsHelper.sanitizeFileName', () => {
@@ -19,7 +19,7 @@ describe('fsHelper.sanitizeFileName', () => {
 
   it('resolves Windows filename collisions non-destructively via auto-increment', async () => {
     const existing = new Set(['C:\\Music\\Track.m4a', 'C:\\Music\\Track (1).m4a']);
-    const resolved = await resolveUniqueFilePath('C:\\Music', 'Track', '.m4a', async (p) => existing.has(p));
+    const [resolved] = await resolveUniqueFilePairPaths('C:\\Music', 'Track', ['.m4a'], async (p) => existing.has(p));
     assert.match(resolved, /Track \(2\)\.m4a$/);
   });
 

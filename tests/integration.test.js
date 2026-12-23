@@ -193,13 +193,10 @@ describe('integration: dynamic audio strategy & dual output with real ffmpeg', (
               rankCandidates() {
                 return [];
               },
-              async downloadCoverFromUrl() {
-                return null;
-              },
             },
             spotifySvc: { hasCredentials: () => false },
             ytdlSvc: {
-              normalizeVideoUrl: (id) => `https://www.youtube.com/watch?v=${id}`,
+              parseYoutubeVideoUrl: (id) => ({ videoId: id, canonicalUrl: `https://www.youtube.com/watch?v=${id}` }),
               async probeVideoMetadata(id) {
                 return {
                   videoId: id,

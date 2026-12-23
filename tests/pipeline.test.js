@@ -207,7 +207,7 @@ describe('file batch', () => {
             async probeVideoMetadata(videoId) {
               return { videoId, merged: { title: 'Video', artist: 'A', warnings: [] }, oembed: {}, ytDlp: {} };
             },
-            normalizeVideoUrl: (id) => id,
+            parseYoutubeVideoUrl: (id) => ({ videoId: id, canonicalUrl: id }),
             async downloadAudioFromVideoId() {
               throw new Error('stop at download');
             },

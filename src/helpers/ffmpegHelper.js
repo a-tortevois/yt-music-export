@@ -1,5 +1,6 @@
 const { execCommand } = require('./processHelper');
 const { createProgressBar } = require('./progressHelper');
+const { LIBFDK_AAC_ENCODER } = require('./patterns');
 
 const COMPACT_BITRATE_BPS = 320_000;
 const COMPACT_BITRATE_WARN_MIN = 240_000;
@@ -111,17 +112,6 @@ const probeMediaFile = async (inputFile) => {
 };
 
 /**
- * Detect media duration in seconds via ffprobe.
- * @param {string} inputFile
- * @returns {Promise<number | null>}
- */
-const getMediaDuration = async (inputFile) => {
-  const stdout = await execCommand('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', inputFile]);
-  const duration = Number.parseFloat(stdout.trim());
-  return Number.isFinite(duration) && duration > 0 ? duration : null;
-};
-
-/**
  * Validate a downloaded/converted media file using ffprobe before publishing.
  * Ensures at least one stream (audio and optionally video) exists and duration is readable.
  * @param {string} inputFile
@@ -147,7 +137,7 @@ const validateMediaFile = async (inputFile, options = {}) => {
 const detectAacEncoder = () => {
   if (!cachedAacEncoderPromise) {
     cachedAacEncoderPromise = execCommand('ffmpeg', ['-hide_banner', '-encoders'])
-      .then((stdout) => (/\blibfdk_aac\b/i.test(stdout) ? 'libfdk_aac' : 'aac'))
+      .then((stdout) => (LIBFDK_AAC_ENCODER.test(stdout) ? 'libfdk_aac' : 'aac'))
       .catch(() => 'aac');
   }
   return cachedAacEncoderPromise;
@@ -331,7 +321,6 @@ module.exports = {
   chooseAudioStrategy,
   convertM4aFile,
   detectAacEncoder,
-  getMediaDuration,
   probeMediaFile,
   validateMediaFile,
   validateProducedAudio,
