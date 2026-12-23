@@ -19,6 +19,22 @@ const defaultCacheRoot = path.join(__dirname, '../../.cache');
  */
 
 /**
+ * @typedef {object} Expansion
+ * @property {Array<Partial<TrackMetadata> | null>} tracks
+ * @property {Array<{ index: number, title: string, reason: string }>} unavailable
+ * @property {string} outputDir
+ * @property {string} [collectionName]
+ * @property {{ collectionId?: string, albumName?: string } | null} editionPreference
+ */
+
+/**
+ * @typedef {object} PipelineDeps
+ * @property {PromptAdapter} [promptAdapter]
+ * @property {string} [cacheRoot]
+ * @property {{ itunesSvc?: typeof itunesService, spotifySvc?: typeof spotifyService, ytdlSvc?: typeof ytdlService }} [services]
+ */
+
+/**
  * @typedef {object} PromptAdapter
  * @property {(ctx: { rankedCandidates: any[], hasSpotifyCredentials: boolean, error: Error | null }) => Promise<{ action: 'select', item: TrackMetadata } | { action: 'manual_url', urlOrId: string } | { action: 'retry' | 'spotify_fallback' | 'keep_original' | 'skip_track' }>} selectItunesMatch
  * @property {(currentQuery: { artist: string, title: string, album: string }, includeAlbum?: boolean) => Promise<{ artist: string, title: string, album: string }>} promptRefineQuery
@@ -26,6 +42,7 @@ const defaultCacheRoot = path.join(__dirname, '../../.cache');
  * @property {(ctx: { candidates: any[], error: Error | null }) => Promise<{ action: 'select', candidate: any } | { action: 'manual_video', videoIdOrUrl: string } | { action: 'retry' | 'spotify_isrc_fallback' | 'skip_track' }>} selectYoutubeCandidate
  * @property {(ctx: { delta: import('../models/types').DurationComparison }) => Promise<'continue' | 'reselect_video' | 'skip_track'>} handleDurationMismatch
  * @property {(ctx: { errorMessage: string, hasSpotifyCoverFallback: boolean }) => Promise<'retry' | 'spotify_cover' | 'no_cover' | 'skip_track'>} handleCoverFailure
+ * @property {(ctx: { invalidLines: import('../models/types').ParsedInputLine[], validCount: number }) => Promise<boolean>} confirmInvalidLines
  */
 
 /**
@@ -33,6 +50,9 @@ const defaultCacheRoot = path.join(__dirname, '../../.cache');
  * @returns {PromptAdapter}
  */
 const createAutoPromptAdapter = () => ({
+  async confirmInvalidLines() {
+    return true;
+  },
   async selectItunesMatch({ rankedCandidates, error }) {
     if (error) {
       throw error;
@@ -789,108 +809,161 @@ const unavailableReport = (request, unavailable) => ({
 });
 
 /**
- * Execute a normalized request (single track/video or ordered album/playlist batch) and return a structured `BatchReport`.
+ * Fetch the tracks behind a normalized request (one track/video, or every entry of an album/playlist).
  * @param {NormalizedRequest} request
- * @param {{ promptAdapter?: PromptAdapter, cacheRoot?: string, services?: { itunesSvc?: typeof itunesService, spotifySvc?: typeof spotifyService, ytdlSvc?: typeof ytdlService } }} [deps]
- * @returns {Promise<BatchReport>}
+ * @param {{ itunesSvc: typeof itunesService, spotifySvc: typeof spotifyService }} services
+ * @returns {Promise<Expansion>}
  */
-const runPipeline = async (request, deps = {}) => {
-  const itunesSvc = deps.services?.itunesSvc || itunesService;
-  const spotifySvc = deps.services?.spotifySvc || spotifyService;
-  const ytdlSvc = deps.services?.ytdlSvc || ytdlService;
-  const promptAdapter = request.options.auto ? createAutoPromptAdapter() : deps.promptAdapter || createAutoPromptAdapter();
-  const cacheRoot = deps.cacheRoot || defaultCacheRoot;
-
-  let collectionName;
-  let targetOutputDir = request.options.outputDir;
-  /** @type {Array<Partial<TrackMetadata> | null>} */
-  let tracksToProcess = [];
-  /** @type {TrackReport[]} */
-  const preSkippedReports = [];
-  /** @type {{ collectionId?: string, albumName?: string } | null} */
-  let editionPreference = null;
+const expandRequest = async (request, { itunesSvc, spotifySvc }) => {
+  /** @type {Expansion} */
+  const expansion = { tracks: [], unavailable: [], outputDir: request.options.outputDir, collectionName: undefined, editionPreference: null };
+  const useSubfolder = (name, fallback) => {
+    expansion.outputDir = path.join(request.options.outputDir, sanitizeFileName(name) || fallback);
+  };
 
   if (request.provider === 'spotify') {
     await spotifySvc.init();
     if (request.resourceType === 'track') {
-      const track = await spotifySvc.getTrackByUrlOrId(request.resourceId);
-      tracksToProcess = [track];
+      expansion.tracks = [await spotifySvc.getTrackByUrlOrId(request.resourceId)];
     } else if (request.resourceType === 'album') {
       const album = await spotifySvc.getAlbumByUrlOrId(request.resourceId);
-      collectionName = album.name;
-      targetOutputDir = path.join(request.options.outputDir, sanitizeFileName(`${album.artist} - ${album.name}`) || 'spotify-album');
-      tracksToProcess = album.tracks;
-      preSkippedReports.push(...(album.unavailableTracks || []).map((entry) => unavailableReport(request, entry)));
-      editionPreference = { albumName: album.name };
+      expansion.collectionName = album.name;
+      useSubfolder(`${album.artist} - ${album.name}`, 'spotify-album');
+      expansion.tracks = album.tracks;
+      expansion.unavailable = album.unavailableTracks || [];
+      expansion.editionPreference = { albumName: album.name };
     } else if (request.resourceType === 'playlist') {
       const playlist = await spotifySvc.getPlaylistByUrlOrId(request.resourceId);
-      collectionName = playlist.name;
-      targetOutputDir = path.join(request.options.outputDir, sanitizeFileName(playlist.name) || 'spotify-playlist');
-      preSkippedReports.push(...(playlist.unavailableTracks || []).map((entry) => unavailableReport(request, entry)));
-      tracksToProcess = playlist.tracks;
+      expansion.collectionName = playlist.name;
+      useSubfolder(playlist.name, 'spotify-playlist');
+      expansion.tracks = playlist.tracks;
+      expansion.unavailable = playlist.unavailableTracks || [];
     }
   } else if (request.provider === 'apple') {
     await itunesSvc.init();
     const resource = await resolveAppleInput(request, itunesSvc);
     if (request.resourceType === 'album') {
-      collectionName = resource.albumName;
-      targetOutputDir = path.join(request.options.outputDir, sanitizeFileName(`${resource.artistName || ''} - ${resource.albumName || 'apple-album'}`) || 'apple-album');
-      tracksToProcess = resource.tracks;
+      expansion.collectionName = resource.albumName;
+      useSubfolder(`${resource.artistName || ''} - ${resource.albumName || 'apple-album'}`, 'apple-album');
+      expansion.tracks = resource.tracks;
     } else {
-      tracksToProcess = [resource.tracks[0]];
+      expansion.tracks = [resource.tracks[0]];
     }
   } else if (request.provider === 'youtube') {
-    tracksToProcess = [null];
+    expansion.tracks = [null];
   }
 
-  const reports = [...preSkippedReports];
+  return expansion;
+};
+
+/**
+ * Process the tracks of an expanded request one at a time. Report `index` is the position in the resource.
+ * @param {{
+ *   request: NormalizedRequest,
+ *   expansion: Expansion,
+ *   promptAdapter: PromptAdapter,
+ *   cacheRoot: string,
+ *   services: { itunesSvc: typeof itunesService, spotifySvc: typeof spotifyService, ytdlSvc: typeof ytdlService },
+ *   duplicateOf?: (sourceTrack: Partial<TrackMetadata> | null) => string | null,
+ * }} params
+ * @returns {Promise<TrackReport[]>}
+ */
+const runTracks = async ({ request, expansion, promptAdapter, cacheRoot, services, duplicateOf }) => {
+  const { tracks, unavailable, outputDir, editionPreference } = expansion;
+  const reports = unavailable.map((entry) => unavailableReport(request, entry));
   // Unavailable entries keep their album/playlist position; playable tracks fill the remaining ones.
-  const takenPositions = new Set(preSkippedReports.map((r) => r.index));
+  const takenPositions = new Set(reports.map((r) => r.index));
   let trackIndex = 0;
-  for (let i = 0; i < tracksToProcess.length; i += 1) {
-    const sourceTrack = tracksToProcess[i];
+  for (const sourceTrack of tracks) {
     do {
       trackIndex += 1;
     } while (takenPositions.has(trackIndex));
-    if (tracksToProcess.length > 1 && sourceTrack) {
-      console.log(`\n=== [${trackIndex}/${tracksToProcess.length + takenPositions.size}] ${sourceTrack.artist || 'Unknown'} - ${sourceTrack.title || 'Unknown'} ===`);
-    }
-    const trackReport = await processTrackItem({
-      index: trackIndex,
-      request,
-      sourceTrack,
-      outputDir: targetOutputDir,
-      promptAdapter,
-      cacheRoot,
-      services: { itunesSvc, spotifySvc, ytdlSvc },
-      editionPreference,
-    });
-    reports.push(trackReport);
-  }
-  reports.sort((a, b) => a.index - b.index);
 
-  const summary = {
-    succeeded: reports.filter((r) => r.status === 'succeeded'),
-    partial: reports.filter((r) => r.status === 'partial'),
-    skipped: reports.filter((r) => r.status === 'skipped'),
-    failed: reports.filter((r) => r.status === 'failed'),
-  };
+    const duplicateReason = duplicateOf?.(sourceTrack);
+    if (duplicateReason) {
+      reports.push({
+        ...unavailableReport(request, { index: trackIndex, title: '', reason: duplicateReason }),
+        selectedMetadata: sourceTrack ? { title: sourceTrack.title, artist: sourceTrack.artist } : null,
+        reason: duplicateReason,
+      });
+      continue;
+    }
+
+    if (tracks.length > 1 && sourceTrack) {
+      console.log(`\n=== [${trackIndex}/${tracks.length + takenPositions.size}] ${sourceTrack.artist || 'Unknown'} - ${sourceTrack.title || 'Unknown'} ===`);
+    }
+    reports.push(
+      await processTrackItem({
+        index: trackIndex,
+        request,
+        sourceTrack,
+        outputDir,
+        promptAdapter,
+        cacheRoot,
+        services,
+        editionPreference,
+      }),
+    );
+  }
+  return reports.sort((a, b) => a.index - b.index);
+};
+
+/**
+ * @param {TrackReport[]} reports
+ * @returns {BatchReport['summary']}
+ */
+const buildSummary = (reports) => ({
+  succeeded: reports.filter((r) => r.status === 'succeeded'),
+  partial: reports.filter((r) => r.status === 'partial'),
+  skipped: reports.filter((r) => r.status === 'skipped'),
+  failed: reports.filter((r) => r.status === 'failed'),
+});
+
+/**
+ * Apply the service overrides and pick the prompt adapter shared by single runs and file batches.
+ * @param {{ auto: boolean }} options
+ * @param {PipelineDeps} deps
+ */
+const resolveDeps = (options, deps) => ({
+  services: {
+    itunesSvc: deps.services?.itunesSvc || itunesService,
+    spotifySvc: deps.services?.spotifySvc || spotifyService,
+    ytdlSvc: deps.services?.ytdlSvc || ytdlService,
+  },
+  promptAdapter: options.auto ? createAutoPromptAdapter() : deps.promptAdapter || createAutoPromptAdapter(),
+  cacheRoot: deps.cacheRoot || defaultCacheRoot,
+});
+
+/**
+ * Execute a normalized request (single track/video or ordered album/playlist batch) and return a structured `BatchReport`.
+ * @param {NormalizedRequest} request
+ * @param {PipelineDeps} [deps]
+ * @returns {Promise<BatchReport>}
+ */
+const runPipeline = async (request, deps = {}) => {
+  const { services, promptAdapter, cacheRoot } = resolveDeps(request.options, deps);
+  const expansion = await expandRequest(request, services);
+  const reports = await runTracks({ request, expansion, promptAdapter, cacheRoot, services });
 
   return {
     request,
-    collectionName,
+    collectionName: expansion.collectionName,
     total: reports.length,
     tracks: reports,
-    summary,
+    summary: buildSummary(reports),
   };
 };
 
 module.exports = {
+  buildSummary,
   createAutoPromptAdapter,
   downloadCoverWithFallback,
+  expandRequest,
   processTrackItem,
   resolveSpotifyInteractive,
   resolveTrackEnrichment,
+  resolveDeps,
   resolveYoutubeCandidate,
   runPipeline,
+  runTracks,
 };

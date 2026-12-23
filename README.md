@@ -89,6 +89,7 @@ node ./src/index.js --youtube --videoId "iGd8YFtWvEE" --artist "Artist" --title 
 Accepted CLI flags:
 
 - `--url <url>`: Auto-detect provider and resource type (`track`, `album`, `playlist`, `video`)
+- `--file <path>`: Batch input, one URL or prefixed ID per line (see below)
 - `--spotify`, `--apple`, `--youtube`: Explicit input provider
 - `--trackId <id>` (`--spotify` / `--apple`), `--albumId <id>` (`--spotify` / `--apple`), `--playlistId <id>` (`--spotify`), `--videoId <id>` (`--youtube`)
 - `--video`: Keep `.mp4` video alongside tagged `.m4a` (music tags applied to `.m4a` only)
@@ -99,6 +100,33 @@ Accepted CLI flags:
 - `--help`: Display help
 
 All other parameters or invalid provider/identifier combinations are rejected.
+
+### Batch file (`--file`)
+
+Process a list mixing Spotify, Apple Music / iTunes and YouTube entries:
+
+```bash
+node ./src/index.js --file "examples/mixed.txt" --auto
+```
+
+One entry per line, UTF-8. Blank lines and lines starting with `#` or `//` are ignored. See [examples/mixed.txt](examples/mixed.txt).
+
+| Provider             | Accepted forms                                                                                                                 | Resource types               |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------ | ---------------------------- |
+| Spotify              | `open.spotify.com/{track,album,playlist}/<id>` URL, `spotify:<type>:<id>`                                                      | `track`, `album`, `playlist` |
+| YouTube              | `youtube.com/watch?v=`, `youtu.be/<id>`, `music.youtube.com/...`, `youtube.com/shorts/<id>` URL, `youtube:<id>`                | `video`                      |
+| Apple Music / iTunes | `music.apple.com` and `itunes.apple.com` song or album URL (`?i=<trackId>` is a track), `apple:track:<id>`, `apple:album:<id>` | `track`, `album`             |
+
+- URLs need their `https://`.
+- **Bare IDs are rejected** (`ambiguous_identifier`): in a mixed list they do not say which provider or type is meant, so use a prefix.
+- Other rejection reasons: `invalid_url`, `unsupported_provider`, `unsupported_resource` (YouTube playlist or channel, artist pages, Apple Music playlists).
+- Every line is checked before anything is downloaded. Invalid lines are listed; you are asked once whether to continue, and `--auto` continues with a warning.
+- Albums and playlists expand into their tracks when their line is reached, into the usual subfolder. A line that fails (network error, unavailable album...) does not stop the batch.
+- **Duplicates** are processed once (`duplicate_of_line_<n>`), whether two lines name the same resource or the same track appears in several albums or playlists. The same song from two providers (a Spotify link and a YouTube link) is **not** detected and is exported twice.
+- Without Spotify credentials, track and playlist lines use the limited public data (as with `--url`), and album lines fail with `spotify_credentials_missing`.
+- `--video`, `--videoOnly`, `--output` and `--auto` apply to every track. `--file` cannot be combined with another input or with `--artist`, `--title` or `--album`.
+- The final summary adds line counts and the failed and skipped lines with their line numbers.
+- **Re-running** a file has no memory of the previous run: tracks already exported are exported again as `Title (1).m4a`. To retry, keep only the failed lines.
 
 ### Option 2: `./src/info.json` (no-argument fallback)
 
@@ -114,6 +142,7 @@ When invoked with no CLI parameters (`npm start`), `./src/info.json` is used if 
   "albumId": "",
   "playlistId": "",
   "videoId": "",
+  "file": "",
   "video": false,
   "videoOnly": false,
   "output": "",

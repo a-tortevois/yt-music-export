@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { describe, it } = require('node:test');
 
+const { runFileBatch } = require('../src/core/batch/fileBatch');
 const { toFfmpegMetadata } = require('../src/core/metadataMerge');
 const { runPipeline } = require('../src/core/pipeline');
 const { itunesService } = require('../src/services/itunesService');
@@ -123,5 +124,155 @@ describe('Apple Music input', () => {
       },
     };
     await assert.rejects(runPipeline(request, { services: { itunesSvc } }), /No Apple Music \/ iTunes tracks found/);
+  });
+});
+
+describe('file batch', () => {
+  const lines = (...raws) => raws.map((raw, i) => ({ line: i + 1, raw }));
+  const track = (id, title) => ({ title, artist: 'A', source: 'spotify', sourceId: id });
+  const itunesSvc = {
+    async init() {},
+    async searchForItem({ track: title }) {
+      return [{ title, artist: 'A', source: 'itunes' }];
+    },
+    rankCandidates: (results) => results.map((result) => ({ result })),
+  };
+  const spotifySvc = {
+    hasCredentials: () => true,
+    async init() {},
+    async getAlbumByUrlOrId(id) {
+      if (id === 'broken00000000000000000') {
+        throw new Error('Network error while contacting Spotify');
+      }
+      return { name: 'Album', artist: 'A', tracks: [track('t1', 'One'), track('t2', 'Two')] };
+    },
+    async getPlaylistByUrlOrId() {
+      return { name: 'List', tracks: [track('t2', 'Two'), track('t3', 'Three')] };
+    },
+    async getTrackByUrlOrId(id) {
+      return track(id, 'Single');
+    },
+  };
+  const run = (raws, { spotify = spotifySvc, ...extra } = {}, promptAdapter) =>
+    runFileBatch({ file: 'mix.txt', lines: lines(...raws), totalLines: raws.length + 1, options: options(extra) }, { promptAdapter, services: { itunesSvc, spotifySvc: spotify, ytdlSvc: failingYtdl } });
+  const outcome = (report) => report.tracks.map((t) => [t.index, t.input.line, t.selectedMetadata?.title ?? null, t.status]);
+
+  it('keeps file order, dedups tracks and isolates a failing line', async () => {
+    const report = await run(['spotify:album:album000000000000000', 'garbage here', 'spotify:album:broken00000000000000000', 'spotify:playlist:list0000000000000000', 'spotify:track:t1', 'spotify:album:album000000000000000']);
+
+    assert.deepEqual(outcome(report), [
+      [1, 1, 'One', 'failed'],
+      [2, 1, 'Two', 'failed'],
+      [3, 2, null, 'failed'],
+      [4, 3, null, 'failed'],
+      [5, 4, 'Two', 'skipped'],
+      [6, 4, 'Three', 'failed'],
+      [7, 5, 'Single', 'skipped'],
+      [8, 6, null, 'skipped'],
+    ]);
+    assert.deepEqual(
+      report.tracks.filter((t) => t.status === 'skipped').map((t) => t.reason),
+      ['duplicate_of_line_1', 'duplicate_of_line_1', 'duplicate_of_line_1'],
+    );
+    assert.equal(report.tracks[3].reason, 'Network error while contacting Spotify');
+    assert.deepEqual(report.tracks[1].input, {
+      mode: 'file',
+      file: 'mix.txt',
+      line: 1,
+      raw: 'spotify:album:album000000000000000',
+      provider: 'spotify',
+      resourceType: 'album',
+      resourceId: 'album000000000000000',
+      trackId: 't2',
+      positionInResource: 2,
+    });
+    assert.deepEqual([report.fileSummary.linesRead, report.fileSummary.ignored, report.fileSummary.invalid, report.fileSummary.duplicate], [7, 1, 1, 1]);
+    assert.deepEqual(report.fileSummary.breakdown, { 'spotify album': 3, 'spotify playlist': 1, 'spotify track': 1 });
+  });
+
+  it('runs a mixed-provider file in file order with album tracks contiguous', async () => {
+    const report = await runFileBatch(
+      { file: 'mix.txt', lines: lines('youtube:iGd8YFtWvEE', 'spotify:track:t9', 'spotify:album:album000000000000000', 'apple:track:123'), totalLines: 4, options: options() },
+      {
+        services: {
+          spotifySvc,
+          itunesSvc: {
+            ...itunesSvc,
+            async lookupResource() {
+              return { tracks: [{ title: 'Apple', artist: 'A', sourceId: '123', source: 'itunes' }] };
+            },
+          },
+          ytdlSvc: {
+            ...failingYtdl,
+            async probeVideoMetadata(videoId) {
+              return { videoId, merged: { title: 'Video', artist: 'A', warnings: [] }, oembed: {}, ytDlp: {} };
+            },
+            normalizeVideoUrl: (id) => id,
+            async downloadAudioFromVideoId() {
+              throw new Error('stop at download');
+            },
+          },
+        },
+      },
+    );
+    assert.deepEqual(
+      report.tracks.map((t) => [t.input.line, t.selectedMetadata?.title]),
+      [
+        [1, 'Video'],
+        [2, 'Single'],
+        [3, 'One'],
+        [3, 'Two'],
+        [4, 'Apple'],
+      ],
+    );
+  });
+
+  it('fails only Spotify albums without credentials', async () => {
+    const report = await run(['spotify:album:album000000000000000', 'spotify:track:t9'], { spotify: { ...spotifySvc, hasCredentials: () => false } });
+    assert.match(report.tracks[0].reason, /^spotify_credentials_missing/);
+    assert.equal(report.tracks[1].selectedMetadata.title, 'Single');
+  });
+
+  it('asks once about invalid lines, and only without --auto', async () => {
+    let asked = 0;
+    const adapter = {
+      async confirmInvalidLines() {
+        asked += 1;
+        return false;
+      },
+    };
+    await run(['garbage here', 'spotify:track:t9'], {}, adapter);
+    assert.equal(asked, 0);
+    await assert.rejects(run(['garbage here', 'also garbage', 'spotify:track:t9'], { auto: false }, adapter), /Batch cancelled/);
+    assert.equal(asked, 1);
+  });
+
+  it('prompts for every expanded track without --auto', async () => {
+    let prompted = 0;
+    const adapter = {
+      async selectItunesMatch() {
+        prompted += 1;
+        return { action: 'skip_track' };
+      },
+    };
+    await run(['spotify:album:album000000000000000', 'spotify:track:t9'], { auto: false }, adapter);
+    assert.equal(prompted, 3);
+  });
+
+  it('applies --video and --videoOnly to every track', async () => {
+    for (const mode of ['video', 'videoOnly']) {
+      const downloads = [];
+      const ytdlSvc = {
+        async searchYoutubeCandidates() {
+          return [{ id: 'iGd8YFtWvEE', url: 'u' }];
+        },
+        async downloadVideoFromVideoId() {
+          downloads.push(mode);
+          throw new Error('stop at download');
+        },
+      };
+      await runFileBatch({ file: 'mix.txt', lines: lines('spotify:album:album000000000000000', 'spotify:track:t9'), totalLines: 2, options: options({ [mode]: true }) }, { services: { itunesSvc, spotifySvc, ytdlSvc } });
+      assert.equal(downloads.length, 3);
+    }
   });
 });

@@ -94,6 +94,21 @@ const formatYoutubeCandidateTitle = (candidate, index) => {
  */
 const createCliPromptAdapter = () => ({
   /**
+   * Ask once whether a batch file with invalid lines should still be processed.
+   */
+  async confirmInvalidLines({ invalidLines, validCount }) {
+    return askOne(
+      {
+        type: 'confirm',
+        name: 'proceed',
+        message: `${invalidLines.length} invalid line(s). Continue with the ${validCount} valid line(s)?`,
+        initial: true,
+      },
+      'Batch confirmation was cancelled by user.',
+    );
+  },
+
+  /**
    * Choose an iTunes entry, enter an Apple Music/iTunes URL or ID, refine search, switch to Spotify, keep original metadata, or skip track.
    */
   async selectItunesMatch({ rankedCandidates, hasSpotifyCredentials, error }) {

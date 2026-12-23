@@ -5,6 +5,7 @@ const path = require('node:path');
 const { describe, it } = require('node:test');
 
 const { normalizeInfoJson, normalizeRequest, parseCliArgs, parseUrlInput, resolveCliRequest } = require('../src/cli/args');
+const { readInputFile } = require('../src/cli/inputFile');
 const { formatMetadataCandidateTitle, formatYoutubeCandidateTitle } = require('../src/cli/prompts');
 
 describe('cli/args parseCliArgs & validation matrix', () => {
@@ -106,5 +107,45 @@ describe('cli/prompts formatting', () => {
 
     const ytLine = formatYoutubeCandidateTitle({ title: 'Get Lucky', channel: 'Daft Punk - Topic', durationSec: 224, isArtTrack: true, displayDelta: '+6.0s vs. iTunes entry' }, 0);
     assert.equal(ytLine, '#01: [Art Track] Get Lucky - Daft Punk - Topic - 3:44 (+6.0s vs. iTunes entry)');
+  });
+});
+
+describe('cli --file', () => {
+  const normalize = (...argv) => normalizeRequest(parseCliArgs(argv));
+
+  it('is exclusive with other inputs and overrides', () => {
+    for (const extra of [['--url', 'https://youtu.be/iGd8YFtWvEE'], ['--youtube'], ['--spotify'], ['--apple'], ['--trackId', '1'], ['--albumId', '1'], ['--playlistId', '1'], ['--videoId', 'iGd8YFtWvEE']]) {
+      assert.throws(() => normalize('--file', 'a.txt', ...extra), /--file cannot be combined/, extra[0]);
+    }
+    for (const flag of ['--artist', '--title', '--album']) {
+      assert.throws(() => normalize('--file', 'a.txt', flag, 'x'), /one override/, flag);
+    }
+    assert.throws(() => normalize('--input', 'a.txt'), /Unknown CLI parameter/);
+  });
+
+  it('accepts the output modifiers and resolves the path from the working directory', () => {
+    for (const mode of ['--video', '--videoOnly']) {
+      const request = normalize('--file', 'a.txt', mode, '--output', 'D:\\Music', '--auto');
+      assert.equal(request.file, path.resolve('a.txt'));
+      assert.equal(request.options.outputDir, 'D:\\Music');
+      assert.equal(request.options[mode.slice(2)], true);
+    }
+    assert.equal(normalizeInfoJson({ file: 'a.txt' }).file, path.resolve('a.txt'));
+  });
+
+  it('rejects a missing, unreadable or empty file before processing', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'yt-file-test-'));
+    try {
+      const empty = path.join(dir, 'empty.txt');
+      await writeFile(empty, '# only a comment\n\n');
+      await assert.rejects(readInputFile(path.join(dir, 'missing.txt')), /not found/);
+      await assert.rejects(readInputFile(dir), /Unable to read/);
+      await assert.rejects(readInputFile(empty), /no entry/);
+
+      await writeFile(empty, '# c\nyoutube:iGd8YFtWvEE\n');
+      assert.deepEqual(await readInputFile(empty), { lines: [{ line: 2, raw: 'youtube:iGd8YFtWvEE' }], totalLines: 2 });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

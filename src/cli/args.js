@@ -1,6 +1,7 @@
 const { readFile } = require('node:fs/promises');
 const path = require('node:path');
 
+const { parseUrlInput } = require('../core/urlInput');
 const { itunesService } = require('../services/itunesService');
 const { spotifyService } = require('../services/spotifyService');
 const { ytdlService } = require('../services/youtubeDownloadService');
@@ -9,11 +10,12 @@ const defaultOutputFolder = process.env.OUTPUT_DIR || 'D:\\Downloads';
 
 const HELP_TEXT = `Usage: node ./src/index.js [options]
 
-Input Selection (use --url OR one provider flag + matching identifier):
+Input Selection (use --url OR one provider flag + matching identifier OR --file):
   --url <url>                Auto-detect provider (Spotify, Apple Music, YouTube) & resource type
   --spotify                  Use Spotify as input provider (requires --trackId, --albumId, or --playlistId)
   --apple                    Use Apple Music / iTunes as input provider (requires --trackId or --albumId)
   --youtube                  Use YouTube as input provider (requires --videoId)
+  --file <path>              Batch: one URL or prefixed ID per line (blank, # and // lines are ignored)
 
 Identifiers:
   --trackId <id>             Track ID (with --spotify or --apple)
@@ -31,6 +33,11 @@ Output & Metadata Modifiers:
   --album <name>             Override album name
   --help                     Show this help message
 
+Batch File:
+  Accepts Spotify, Apple Music / iTunes and YouTube URLs, plus spotify:<type>:<id>, youtube:<id>,
+  apple:track:<id> and apple:album:<id>. Bare IDs are rejected. Not allowed with --artist/--title/--album.
+  Example: node ./src/index.js --file "examples/mixed.txt" --auto
+
 Audio Output Strategy:
   - AAC source: remuxed losslessly (-c:a copy) to <name>.m4a (no companion file)
   - ALAC source: remuxed losslessly (-c:a copy) to <name>.m4a + AAC 320k companion <name>.320k.m4a
@@ -41,10 +48,10 @@ Fallback:
   Running with no CLI arguments reads ./src/info.json if it exists.
 `;
 
-const ALLOWED_FLAGS = new Set(['url', 'spotify', 'youtube', 'apple', 'trackId', 'albumId', 'playlistId', 'videoId', 'video', 'videoOnly', 'output', 'auto', 'artist', 'title', 'album', 'help']);
+const ALLOWED_FLAGS = new Set(['url', 'spotify', 'youtube', 'apple', 'trackId', 'albumId', 'playlistId', 'videoId', 'file', 'video', 'videoOnly', 'output', 'auto', 'artist', 'title', 'album', 'help']);
 
 const BOOLEAN_FLAGS = new Set(['spotify', 'youtube', 'apple', 'video', 'videoOnly', 'auto', 'help']);
-const VALUE_FLAGS = new Set(['url', 'trackId', 'albumId', 'playlistId', 'videoId', 'output', 'artist', 'title', 'album']);
+const VALUE_FLAGS = new Set(['url', 'trackId', 'albumId', 'playlistId', 'videoId', 'file', 'output', 'artist', 'title', 'album']);
 
 /**
  * Parse raw CLI arguments strictly according to the CLI specification.
@@ -61,6 +68,7 @@ const VALUE_FLAGS = new Set(['url', 'trackId', 'albumId', 'playlistId', 'videoId
  *   albumId: string,
  *   playlistId: string,
  *   videoId: string,
+ *   file: string,
  *   video: boolean,
  *   videoOnly: boolean,
  *   output: string,
@@ -82,6 +90,7 @@ const parseCliArgs = (argv) => {
     albumId: '',
     playlistId: '',
     videoId: '',
+    file: '',
     video: false,
     videoOnly: false,
     output: '',
@@ -138,53 +147,10 @@ const parseCliArgs = (argv) => {
 };
 
 /**
- * Detect provider, resourceType, resourceId, and optional storefront from a `--url` value.
- * @param {string} rawUrl
- * @returns {{ provider: 'spotify' | 'apple' | 'youtube', resourceType: 'track' | 'album' | 'playlist' | 'video', resourceId: string, storefront?: string, searchHint?: string }}
- */
-const parseUrlInput = (rawUrl) => {
-  const trimmed = String(rawUrl || '').trim();
-  if (!trimmed) {
-    throw new Error('Empty --url value.');
-  }
-
-  if (spotifyService.isSpotifyPlaylistInput(trimmed)) {
-    const { playlistId } = spotifyService.parseSpotifyPlaylistUrl(trimmed);
-    return { provider: 'spotify', resourceType: 'playlist', resourceId: playlistId };
-  }
-  if (spotifyService.isSpotifyAlbumInput(trimmed)) {
-    const { albumId } = spotifyService.parseSpotifyAlbumUrl(trimmed);
-    return { provider: 'spotify', resourceType: 'album', resourceId: albumId };
-  }
-  if (spotifyService.isSpotifyTrackInput(trimmed) && /^spotify:track:|open\.spotify\.com/i.test(trimmed)) {
-    const { trackId } = spotifyService.parseSpotifyTrackUrl(trimmed);
-    return { provider: 'spotify', resourceType: 'track', resourceId: trackId };
-  }
-  if (itunesService.isAppleMusicUrl(trimmed)) {
-    const parsed = itunesService.parseItunesUrl(trimmed);
-    if (parsed.resourceType === 'unknown') {
-      throw new Error(`Could not determine whether Apple Music URL is a track or album: "${trimmed}"`);
-    }
-    return {
-      provider: 'apple',
-      resourceType: parsed.resourceType,
-      resourceId: parsed.id,
-      storefront: parsed.country,
-      ...(parsed.searchHint ? { searchHint: parsed.searchHint } : {}),
-    };
-  }
-  if (ytdlService.isYoutubeUrl(trimmed)) {
-    const { videoId } = ytdlService.parseYoutubeVideoUrl(trimmed);
-    return { provider: 'youtube', resourceType: 'video', resourceId: videoId };
-  }
-
-  throw new Error(`Unsupported or unrecognized --url: "${trimmed}"`);
-};
-
-/**
- * Validate parsed CLI / JSON parameters against the validation matrix and return a `NormalizedRequest`.
+ * Validate parsed CLI / JSON parameters against the validation matrix and return a `NormalizedRequest`,
+ * or a `FileRequest` for `--file` (the file itself is read later).
  * @param {Record<string, any>} input
- * @returns {import('../models/types').NormalizedRequest}
+ * @returns {any} `NormalizedRequest | FileRequest`
  */
 const normalizeRequest = (input) => {
   const video = Boolean(input.video);
@@ -201,6 +167,29 @@ const normalizeRequest = (input) => {
     input.playlistId ? { key: 'playlistId', resourceType: 'playlist', value: String(input.playlistId).trim() } : null,
     input.videoId ? { key: 'videoId', resourceType: 'video', value: String(input.videoId).trim() } : null,
   ].filter(Boolean);
+
+  const options = {
+    outputDir: String(input.output || defaultOutputFolder).trim(),
+    video,
+    videoOnly,
+    auto: Boolean(input.auto),
+    overrides: {
+      artist: String(input.artist || '').trim(),
+      title: String(input.title || '').trim(),
+      album: String(input.album || '').trim(),
+    },
+  };
+
+  const file = String(input.file || '').trim();
+  if (file) {
+    if (hasUrl || selectedProviders.length > 0 || identifiers.length > 0) {
+      throw new Error('--file cannot be combined with --url, provider flags (--spotify, --apple, --youtube) or explicit ID flags (--trackId, --albumId, --playlistId, --videoId).');
+    }
+    if (Object.values(options.overrides).some(Boolean)) {
+      throw new Error('--file cannot be combined with --artist, --title or --album: one override would apply to every track.');
+    }
+    return { file: path.resolve(file), options };
+  }
 
   let provider;
   let resourceType;
@@ -220,7 +209,7 @@ const normalizeRequest = (input) => {
     searchHint = resolved.searchHint;
   } else {
     if (selectedProviders.length !== 1) {
-      throw new Error('Specify either --url or exactly one provider flag (--spotify, --apple, or --youtube).');
+      throw new Error('Specify either --url, --file, or exactly one provider flag (--spotify, --apple, or --youtube).');
     }
     provider = selectedProviders[0];
 
@@ -265,24 +254,14 @@ const normalizeRequest = (input) => {
     resourceId,
     ...(storefront ? { storefront } : {}),
     ...(searchHint ? { searchHint } : {}),
-    options: {
-      outputDir: String(input.output || defaultOutputFolder).trim(),
-      video,
-      videoOnly,
-      auto: Boolean(input.auto),
-      overrides: {
-        artist: String(input.artist || '').trim(),
-        title: String(input.title || '').trim(),
-        album: String(input.album || '').trim(),
-      },
-    },
+    options,
   };
 };
 
 /**
  * Validate raw JSON object (from `src/info.json`) against the same CLI rules (no unknown keys).
  * @param {Record<string, unknown>} rawJson
- * @returns {import('../models/types').NormalizedRequest}
+ * @returns {any} `NormalizedRequest | FileRequest`
  */
 const normalizeInfoJson = (rawJson) => {
   if (!rawJson || typeof rawJson !== 'object' || Array.isArray(rawJson)) {
@@ -302,7 +281,7 @@ const normalizeInfoJson = (rawJson) => {
  * Resolve either CLI args or (when invoked with no parameters) `src/info.json`.
  * @param {string[]} [argv]
  * @param {string} [infoJsonPath]
- * @returns {Promise<{ help: boolean, request?: import('../models/types').NormalizedRequest }>}
+ * @returns {Promise<{ help: boolean, request?: any }>}
  */
 const resolveCliRequest = async (argv = process.argv.slice(2), infoJsonPath = path.join(__dirname, '../info.json')) => {
   const parsed = parseCliArgs(argv);

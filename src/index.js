@@ -1,11 +1,14 @@
 const { HELP_TEXT, resolveCliRequest } = require('./cli/args');
+const { readInputFile } = require('./cli/inputFile');
 const { createCliPromptAdapter } = require('./cli/prompts');
+const { runFileBatch } = require('./core/batch/fileBatch');
 const { runPipeline } = require('./core/pipeline');
 const { msToReadableString, secToReadableString } = require('./helpers/mediaHelper');
 
 /**
  * Print a structured summary separating succeeded, partial, skipped, and failed tracks,
  * including remux/encode strategy counts and companion `.320k.m4a` totals.
+ * File batches also get their line counts and the list of lines to fix or re-run.
  * @param {import('./models/types').BatchReport} report
  */
 const printBatchReport = (report) => {
@@ -29,7 +32,8 @@ const printBatchReport = (report) => {
   );
 
   for (const track of report.tracks) {
-    const label = track.selectedMetadata?.title ? `${track.selectedMetadata.artist || 'Unknown'} - ${track.selectedMetadata.title}` : track.input.trackId || track.input.resourceId;
+    const label = track.selectedMetadata?.title ? `${track.selectedMetadata.artist || 'Unknown'} - ${track.selectedMetadata.title}` : track.input.trackId || track.input.resourceId || track.input.raw;
+    const lineRef = track.input.line ? ` (line ${track.input.line})` : '';
     const itunesState = track.itunesMatched ? `iTunes#${track.selectedMetadata?.sourceId || 'matched'}` : 'no iTunes match';
     const preDelta = track.selectedVideo?.preDownloadDelta;
     const videoState = track.selectedVideo ? `YT:${track.selectedVideo.id}${preDelta ? ` (${preDelta.displayText})` : ''}` : 'no video';
@@ -39,9 +43,41 @@ const printBatchReport = (report) => {
     const files = [track.producedFiles.audioFile, track.producedFiles.compactAudioFile, track.producedFiles.videoFile].filter(Boolean).join(' + ') || 'none';
     const reason = track.reason ? ` | Reason: ${track.reason}` : '';
 
-    console.log(`  [${track.status.toUpperCase()}] #${track.index} ${label} | ${itunesState} | ${videoState}${audioStrategy}${refDur}${durationDelta} | Files: ${files}${reason}`);
+    console.log(`  [${track.status.toUpperCase()}] #${track.index}${lineRef} ${label} | ${itunesState} | ${videoState}${audioStrategy}${refDur}${durationDelta} | Files: ${files}${reason}`);
     for (const warning of track.warnings) {
       console.warn(`    [WARN] ${warning.replace(/^\[WARN\]\s*/, '')}`);
+    }
+  }
+
+  if (report.fileSummary) {
+    printFileSummary(report);
+  }
+};
+
+/**
+ * @param {import('./models/types').BatchReport} report
+ */
+const printFileSummary = ({ fileSummary, summary }) => {
+  const { linesRead, ignored, invalid, duplicate, breakdown, tracksPerLine } = fileSummary;
+  console.log(`\nInput file: ${linesRead} lines read, ${ignored} ignored (blank/comments), ${invalid} invalid, ${duplicate} duplicate`);
+  console.log(
+    `  By provider and type: ${
+      Object.entries(breakdown)
+        .map(([key, count]) => `${key}: ${count}`)
+        .join(', ') || 'none'
+    }`,
+  );
+  for (const { line, tracks, collectionName } of tracksPerLine) {
+    console.log(`  Line ${line}: ${tracks} track(s) from "${collectionName}"`);
+  }
+
+  const toFix = [...summary.failed, ...summary.skipped].sort((a, b) => a.index - b.index);
+  if (toFix.length > 0) {
+    console.log('  Failed and skipped lines:');
+    for (const { status, input, reason } of toFix) {
+      const isExpanded = tracksPerLine.some((entry) => entry.line === input.line);
+      const position = isExpanded && input.positionInResource ? `, track ${input.positionInResource}` : '';
+      console.log(`    line ${input.line}${position} [${status.toUpperCase()}] ${reason} - ${input.raw}`);
     }
   }
 };
@@ -59,7 +95,7 @@ const main = async () => {
   console.log('Normalized request:', JSON.stringify(request, null, 2));
 
   const promptAdapter = request.options.auto ? undefined : createCliPromptAdapter();
-  const report = await runPipeline(request, { promptAdapter });
+  const report = request.file ? await runFileBatch({ ...request, ...(await readInputFile(request.file)) }, { promptAdapter }) : await runPipeline(request, { promptAdapter });
 
   printBatchReport(report);
 

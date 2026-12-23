@@ -1,0 +1,8 @@
+# Mixed example
+https://www.youtube.com/watch?v=iGd8YFtWvEE
+https://open.spotify.com/track/2WdHjnrOlz8abkjlSEjMgC
+https://open.spotify.com/album/1twfdonAF1DI9JgJNBzkQH
+spotify:playlist:3oFFKzH5Ce19VzgU3SlEQW
+https://music.apple.com/fr/song/set-me-free-hangin-on/6833042676
+apple:album:6833042675
+youtube:iGd8YFtWvEE

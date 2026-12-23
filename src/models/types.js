@@ -25,6 +25,38 @@
  */
 
 /**
+ * A `--file` batch before the file is read.
+ * @typedef {object} FileRequest
+ * @property {string} file Absolute path of the input list
+ * @property {RequestOptions} options
+ */
+
+/**
+ * @typedef {object} InputLine
+ * @property {number} line 1-based line number
+ * @property {string} raw Trimmed line content
+ */
+
+/**
+ * @typedef {InputLine & {
+ *   status: 'valid' | 'invalid' | 'duplicate',
+ *   request?: { provider: InputProvider, resourceType: ResourceType, resourceId: string, storefront?: string, searchHint?: string },
+ *   reason?: string,
+ *   message?: string,
+ * }} ParsedInputLine
+ */
+
+/**
+ * @typedef {object} FileSummary
+ * @property {number} linesRead
+ * @property {number} ignored Blank and comment lines
+ * @property {number} invalid
+ * @property {number} duplicate Lines repeating an earlier resource
+ * @property {Record<string, number>} breakdown Count of lines per "provider resourceType"
+ * @property {Array<{ line: number, tracks: number, collectionName?: string }>} tracksPerLine Expanded album/playlist lines
+ */
+
+/**
  * Internal business metadata model representing a track regardless of provider.
  * @typedef {object} TrackMetadata
  * @property {string} title
@@ -86,7 +118,8 @@
 /**
  * @typedef {object} TrackReport
  * @property {number} index
- * @property {{ provider: InputProvider, resourceType: ResourceType, resourceId: string, trackId?: string, storefront?: string }} input
+ * @property {{ provider?: InputProvider, resourceType?: ResourceType, resourceId?: string, trackId?: string, storefront?: string, mode?: 'file', file?: string, line?: number, raw?: string, positionInResource?: number }} input
+ *   The provider fields are absent only for an invalid line of a file batch.
  * @property {TrackOutcomeStatus} status
  * @property {boolean} itunesMatched
  * @property {{ source?: MetadataSource, sourceId?: string, storefront?: string, title?: string, artist?: string, album?: string, durationMs?: number } | null} selectedMetadata
@@ -100,11 +133,12 @@
 
 /**
  * @typedef {object} BatchReport
- * @property {NormalizedRequest} request
+ * @property {NormalizedRequest | FileRequest} request
  * @property {string} [collectionName]
  * @property {number} total
  * @property {TrackReport[]} tracks
  * @property {{ succeeded: TrackReport[], partial: TrackReport[], skipped: TrackReport[], failed: TrackReport[] }} summary
+ * @property {FileSummary} [fileSummary] File batches only
  */
 
 module.exports = {};
