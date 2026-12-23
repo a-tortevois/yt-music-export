@@ -20,6 +20,7 @@
  * @property {ResourceType} resourceType
  * @property {string} resourceId
  * @property {string} [storefront]
+ * @property {string} [searchHint] Apple Music URL slug, for the text-search fallback
  * @property {RequestOptions} options
  */
 
@@ -42,6 +43,7 @@
  * @property {string[]} [allArtists]
  * @property {MetadataSource} [source]
  * @property {string} [sourceId]
+ * @property {string} [collectionId] iTunes album edition
  * @property {string} [storefront]
  * @property {boolean} [isPlayable]
  * @property {string} [unavailableReason]
@@ -57,6 +59,31 @@
  */
 
 /**
+ * @typedef {object} AudioMainReport
+ * @property {'remux' | 'encode'} strategy
+ * @property {string} outputCodec
+ * @property {string | null} file
+ */
+
+/**
+ * @typedef {object} AudioCompactReport
+ * @property {'aac'} outputCodec
+ * @property {number} bitrate
+ * @property {string | null} file
+ */
+
+/**
+ * @typedef {object} AudioReport
+ * @property {string | null} sourceCodec
+ * @property {string | null} sourceFormatId
+ * @property {number | null} sourceBitrate
+ * @property {number | null} sourceSampleRate
+ * @property {AudioMainReport | null} main
+ * @property {AudioCompactReport | null} compact
+ * @property {string} [compactSkippedReason]
+ */
+
+/**
  * @typedef {object} TrackReport
  * @property {number} index
  * @property {{ provider: InputProvider, resourceType: ResourceType, resourceId: string, trackId?: string, storefront?: string }} input
@@ -65,7 +92,8 @@
  * @property {{ source?: MetadataSource, sourceId?: string, storefront?: string, title?: string, artist?: string, album?: string, durationMs?: number } | null} selectedMetadata
  * @property {{ id: string, url: string, title: string, channel: string, durationSec: number | null, isArtTrack?: boolean, preDownloadDelta?: DurationComparison } | null} selectedVideo
  * @property {{ expectedDurationMs: number | null, actualDurationSec: number | null, delta: DurationComparison | null }} durationCheck
- * @property {{ audioFile: string | null, videoFile: string | null }} producedFiles
+ * @property {AudioReport | null} audio
+ * @property {{ audioFile: string | null, compactAudioFile: string | null, videoFile: string | null }} producedFiles
  * @property {string[]} warnings
  * @property {string | null} reason
  */

@@ -17,11 +17,13 @@ describe('itunesService URL parser and item mapping', () => {
       id: '6833042676',
       country: 'FR',
       resourceType: 'track',
+      searchHint: 'set me free hangin on',
     });
     assert.deepEqual(itunesService.parseItunesUrl('https://music.apple.com/fr/album/set-me-free-hangin-on-single/6833042675'), {
       id: '6833042675',
       country: 'FR',
       resourceType: 'album',
+      searchHint: 'set me free hangin on single',
     });
     assert.deepEqual(itunesService.parseItunesUrl('https://itunes.apple.com/us/album/id617154241'), {
       id: '617154241',

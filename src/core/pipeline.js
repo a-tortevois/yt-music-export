@@ -138,7 +138,7 @@ const resolveSpotifyInteractive = async ({ initialQuery, referenceDurationMs, re
 /**
  * Enrich an original track metadata entry via iTunes (Step 5), with Spotify fallback & Keep-original options.
  */
-const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront, overrides, auto, promptAdapter, itunesSvc, spotifySvc }) => {
+const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront, overrides, auto, promptAdapter, itunesSvc, spotifySvc, editionPreference = null }) => {
   const warnings = [];
   let spotifyTrackMeta = sourceMeta.source === 'spotify' ? sourceMeta : null;
   let spotifyCoverUrl = spotifyTrackMeta?.coverUrl || null;
@@ -197,7 +197,7 @@ const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront,
       }
     }
 
-    const rankedCandidates = itunesSvc.rankCandidates(candidates, referenceDurationMs, referenceLabel);
+    const rankedCandidates = itunesSvc.rankCandidates(candidates, referenceDurationMs, referenceLabel, editionPreference);
 
     if (auto) {
       if (searchError) {
@@ -243,7 +243,7 @@ const resolveTrackEnrichment = async ({ sourceMeta, isAlreadyItunes, storefront,
         if (lookupTracks.length === 1) {
           return matchedResult(lookupTracks[0], true);
         }
-        const manualRanked = itunesSvc.rankCandidates(lookupTracks, referenceDurationMs, referenceLabel);
+        const manualRanked = itunesSvc.rankCandidates(lookupTracks, referenceDurationMs, referenceLabel, editionPreference);
         const subDecision = await promptAdapter.selectItunesMatch({ rankedCandidates: manualRanked, hasSpotifyCredentials: spotifySvc.hasCredentials(), error: null });
         if (subDecision.action === 'select') {
           return matchedResult(subDecision.item, true);
@@ -449,7 +449,6 @@ const downloadValidateAndPublish = async ({
   finalMetadata,
   itunesMatched,
   spotifyCoverUrl,
-  directVideoId,
   initialCandidate,
   video,
   videoOnly,
@@ -461,6 +460,8 @@ const downloadValidateAndPublish = async ({
   let selectedCandidate = initialCandidate;
   let rawAudioFile = null;
   let rawVideoFile = null;
+  let sourceFormatId = null;
+  let validation = null;
 
   while (true) {
     if (!selectedCandidate) {
@@ -495,23 +496,26 @@ const downloadValidateAndPublish = async ({
     await safeRemove(rawVideoFile);
     rawAudioFile = null;
     rawVideoFile = null;
+    sourceFormatId = null;
 
     if (video || videoOnly) {
       const videoDl = await ytdlSvc.downloadVideoFromVideoId(selectedCandidate.url, finalMetadata.artist, finalMetadata.title, { workDir });
       rawVideoFile = videoDl.filePath;
+      sourceFormatId = videoDl.sourceFormatId ?? null;
       if (!videoDl.ytDlpMetadata.isArtTrack && !videoOnly) {
         report.warnings.push('Selected video does not appear to be a YouTube Music Art Track.');
       }
     } else {
       const audioDl = await ytdlSvc.downloadAudioFromVideoId(selectedCandidate.url, finalMetadata.artist, finalMetadata.title, { workDir });
       rawAudioFile = audioDl.filePath;
+      sourceFormatId = audioDl.sourceFormatId ?? null;
       if (!audioDl.ytDlpMetadata.isArtTrack) {
         report.warnings.push('Selected audio does not appear to be a YouTube Music Art Track.');
       }
     }
 
     const downloadedFile = rawAudioFile || rawVideoFile;
-    const validation = await validateMediaFile(downloadedFile, { requireAudio: !videoOnly, requireVideo: video || videoOnly });
+    validation = await validateMediaFile(downloadedFile, { requireAudio: !videoOnly, requireVideo: video || videoOnly });
     if (!validation.valid) {
       throw new Error(`Downloaded media failed ffprobe validation: ${downloadedFile}`);
     }
@@ -524,7 +528,7 @@ const downloadValidateAndPublish = async ({
       const warnMsg = `Post-download ffprobe duration mismatch (${postDelta.displayText})`;
       console.warn(`[WARN] ${warnMsg}`);
       report.warnings.push(warnMsg);
-      if (!auto && !directVideoId) {
+      if (!auto) {
         const action = await promptAdapter.handleDurationMismatch({ delta: postDelta });
         if (action === 'reselect_video') {
           selectedCandidate = null;
@@ -558,12 +562,28 @@ const downloadValidateAndPublish = async ({
     coverFile = coverResult.coverFile;
   }
 
-  const published = await publishTrackOutputs({ workDir, outputDir, metadata: finalMetadata, coverFile, rawAudioFile, rawVideoFile, video, videoOnly });
-  report.producedFiles = { audioFile: published.audioFile, videoFile: published.videoFile };
-  report.warnings.push(...published.errors);
-  report.status = published.partial ? 'partial' : 'succeeded';
-  if (published.partial) {
-    report.reason = published.errors.join('; ') || 'Only one of M4A/MP4 outputs succeeded in --video mode.';
+  const published = await publishTrackOutputs({
+    workDir,
+    outputDir,
+    metadata: finalMetadata,
+    coverFile,
+    rawAudioFile,
+    rawVideoFile,
+    audioProbe: validation,
+    sourceFormatId,
+    video,
+    videoOnly,
+  });
+  report.audio = published.audio;
+  report.producedFiles = {
+    audioFile: published.audioFile,
+    compactAudioFile: published.compactAudioFile,
+    videoFile: published.videoFile,
+  };
+  report.warnings.push(...published.warnings, ...published.errors);
+  report.status = published.status;
+  if (published.status !== 'succeeded') {
+    report.reason = published.errors.join('; ') || 'Track export did not produce all expected outputs.';
   }
   return report;
 };
@@ -581,7 +601,7 @@ const downloadValidateAndPublish = async ({
  * }} params
  * @returns {Promise<TrackReport>}
  */
-const processTrackItem = async ({ index, request, sourceTrack, outputDir, promptAdapter, cacheRoot = defaultCacheRoot, services = {} }) => {
+const processTrackItem = async ({ index, request, sourceTrack, outputDir, promptAdapter, cacheRoot = defaultCacheRoot, services = {}, editionPreference = null }) => {
   const itunesSvc = services.itunesSvc || itunesService;
   const spotifySvc = services.spotifySvc || spotifyService;
   const ytdlSvc = services.ytdlSvc || ytdlService;
@@ -602,7 +622,8 @@ const processTrackItem = async ({ index, request, sourceTrack, outputDir, prompt
     selectedMetadata: null,
     selectedVideo: null,
     durationCheck: { expectedDurationMs: null, actualDurationSec: null, delta: null },
-    producedFiles: { audioFile: null, videoFile: null },
+    audio: null,
+    producedFiles: { audioFile: null, compactAudioFile: null, videoFile: null },
     warnings: [],
     reason: null,
   };
@@ -641,13 +662,14 @@ const processTrackItem = async ({ index, request, sourceTrack, outputDir, prompt
     if (!videoOnly) {
       const enrichment = await resolveTrackEnrichment({
         sourceMeta: effectiveSourceMeta,
-        isAlreadyItunes: request.provider === 'apple',
+        isAlreadyItunes: request.provider === 'apple' && effectiveSourceMeta.source === 'itunes',
         storefront: request.storefront,
         overrides,
         auto,
         promptAdapter,
         itunesSvc,
         spotifySvc,
+        editionPreference,
       });
 
       report.warnings.push(...enrichment.warnings);
@@ -658,6 +680,10 @@ const processTrackItem = async ({ index, request, sourceTrack, outputDir, prompt
       }
       report.itunesMatched = enrichment.itunesMatched;
       finalMetadata = enrichment.enrichedMeta;
+      // Pin the first matched iTunes collection so the rest of the album stays on that edition.
+      if (editionPreference && enrichment.itunesMatched && !editionPreference.collectionId) {
+        editionPreference.collectionId = finalMetadata.collectionId;
+      }
       spotifyCoverUrl = enrichment.spotifyCoverUrl;
     }
 
@@ -688,7 +714,6 @@ const processTrackItem = async ({ index, request, sourceTrack, outputDir, prompt
       finalMetadata,
       itunesMatched: report.itunesMatched,
       spotifyCoverUrl,
-      directVideoId,
       initialCandidate,
       video,
       videoOnly,
@@ -705,6 +730,63 @@ const processTrackItem = async ({ index, request, sourceTrack, outputDir, prompt
     await safeRemove(workDir);
   }
 };
+
+/**
+ * Resolve an Apple Music / iTunes input: ID lookup in the URL storefront first, then a text search built
+ * from the URL slug when the lookup does not return the requested ID.
+ * @param {NormalizedRequest} request
+ * @param {typeof itunesService} itunesSvc
+ */
+const resolveAppleInput = async (request, itunesSvc) => {
+  const { resourceId, resourceType, storefront, searchHint } = request;
+  const isAlbum = resourceType === 'album';
+  const matchesRequest = (track) => {
+    const id = isAlbum ? track.collectionId : track.sourceId;
+    return id === undefined || id === resourceId;
+  };
+
+  const resource = await itunesSvc.lookupResource(resourceId, { resourceType: isAlbum ? 'album' : 'track', country: storefront });
+  const found = resource.tracks.filter(matchesRequest);
+  if (found.length > 0) {
+    return { ...resource, tracks: found };
+  }
+
+  if (searchHint) {
+    console.warn(`[WARN] iTunes lookup returned nothing for ${resourceType} ${resourceId}; searching for "${searchHint}" instead.`);
+    const query = isAlbum ? { album: searchHint } : { track: searchHint };
+    const results = await itunesSvc.searchForItem({ ...query, country: storefront });
+    const matched = results.filter((track) => (isAlbum ? track.collectionId : track.sourceId) === resourceId);
+    if (matched.length > 0) {
+      return { albumName: matched[0].album, artistName: matched[0].albumArtist, tracks: matched };
+    }
+    // Let the user pick an entry from a search on the slug; --auto must not guess.
+    if (!isAlbum && !request.options.auto) {
+      return { tracks: [{ title: searchHint, artist: '', source: 'manual' }] };
+    }
+  }
+
+  throw new Error(`No Apple Music / iTunes tracks found for ${resourceType} ID ${resourceId}.`);
+};
+
+/**
+ * Report entry for an album/playlist position that cannot be processed.
+ * @param {NormalizedRequest} request
+ * @param {{ index: number, title: string, reason: string }} unavailable
+ * @returns {TrackReport}
+ */
+const unavailableReport = (request, unavailable) => ({
+  index: unavailable.index,
+  input: { provider: request.provider, resourceType: request.resourceType, resourceId: request.resourceId },
+  status: 'skipped',
+  itunesMatched: false,
+  selectedMetadata: { title: unavailable.title },
+  selectedVideo: null,
+  durationCheck: { expectedDurationMs: null, actualDurationSec: null, delta: null },
+  audio: null,
+  producedFiles: { audioFile: null, compactAudioFile: null, videoFile: null },
+  warnings: [],
+  reason: `Unavailable ${request.resourceType} entry (${unavailable.reason})`,
+});
 
 /**
  * Execute a normalized request (single track/video or ordered album/playlist batch) and return a structured `BatchReport`.
@@ -725,6 +807,8 @@ const runPipeline = async (request, deps = {}) => {
   let tracksToProcess = [];
   /** @type {TrackReport[]} */
   const preSkippedReports = [];
+  /** @type {{ collectionId?: string, albumName?: string } | null} */
+  let editionPreference = null;
 
   if (request.provider === 'spotify') {
     await spotifySvc.init();
@@ -736,35 +820,18 @@ const runPipeline = async (request, deps = {}) => {
       collectionName = album.name;
       targetOutputDir = path.join(request.options.outputDir, sanitizeFileName(`${album.artist} - ${album.name}`) || 'spotify-album');
       tracksToProcess = album.tracks;
+      preSkippedReports.push(...(album.unavailableTracks || []).map((entry) => unavailableReport(request, entry)));
+      editionPreference = { albumName: album.name };
     } else if (request.resourceType === 'playlist') {
       const playlist = await spotifySvc.getPlaylistByUrlOrId(request.resourceId);
       collectionName = playlist.name;
       targetOutputDir = path.join(request.options.outputDir, sanitizeFileName(playlist.name) || 'spotify-playlist');
-      for (const unavailable of playlist.unavailableTracks || []) {
-        preSkippedReports.push({
-          index: unavailable.index,
-          input: { provider: 'spotify', resourceType: 'playlist', resourceId: request.resourceId },
-          status: 'skipped',
-          itunesMatched: false,
-          selectedMetadata: { title: unavailable.title },
-          selectedVideo: null,
-          durationCheck: { expectedDurationMs: null, actualDurationSec: null, delta: null },
-          producedFiles: { audioFile: null, videoFile: null },
-          warnings: [],
-          reason: `Unavailable playlist entry (${unavailable.reason})`,
-        });
-      }
+      preSkippedReports.push(...(playlist.unavailableTracks || []).map((entry) => unavailableReport(request, entry)));
       tracksToProcess = playlist.tracks;
     }
   } else if (request.provider === 'apple') {
     await itunesSvc.init();
-    const resource = await itunesSvc.lookupResource(request.resourceId, {
-      resourceType: request.resourceType === 'album' ? 'album' : 'track',
-      country: request.storefront,
-    });
-    if (resource.tracks.length === 0) {
-      throw new Error(`No Apple Music / iTunes tracks found for ${request.resourceType} ID ${request.resourceId}.`);
-    }
+    const resource = await resolveAppleInput(request, itunesSvc);
     if (request.resourceType === 'album') {
       collectionName = resource.albumName;
       targetOutputDir = path.join(request.options.outputDir, sanitizeFileName(`${resource.artistName || ''} - ${resource.albumName || 'apple-album'}`) || 'apple-album');
@@ -777,11 +844,16 @@ const runPipeline = async (request, deps = {}) => {
   }
 
   const reports = [...preSkippedReports];
+  // Unavailable entries keep their album/playlist position; playable tracks fill the remaining ones.
+  const takenPositions = new Set(preSkippedReports.map((r) => r.index));
+  let trackIndex = 0;
   for (let i = 0; i < tracksToProcess.length; i += 1) {
     const sourceTrack = tracksToProcess[i];
-    const trackIndex = i + 1;
+    do {
+      trackIndex += 1;
+    } while (takenPositions.has(trackIndex));
     if (tracksToProcess.length > 1 && sourceTrack) {
-      console.log(`\n=== [${trackIndex}/${tracksToProcess.length}] ${sourceTrack.artist || 'Unknown'} - ${sourceTrack.title || 'Unknown'} ===`);
+      console.log(`\n=== [${trackIndex}/${tracksToProcess.length + takenPositions.size}] ${sourceTrack.artist || 'Unknown'} - ${sourceTrack.title || 'Unknown'} ===`);
     }
     const trackReport = await processTrackItem({
       index: trackIndex,
@@ -791,9 +863,11 @@ const runPipeline = async (request, deps = {}) => {
       promptAdapter,
       cacheRoot,
       services: { itunesSvc, spotifySvc, ytdlSvc },
+      editionPreference,
     });
     reports.push(trackReport);
   }
+  reports.sort((a, b) => a.index - b.index);
 
   const summary = {
     succeeded: reports.filter((r) => r.status === 'succeeded'),

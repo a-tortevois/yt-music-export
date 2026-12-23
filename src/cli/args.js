@@ -22,7 +22,7 @@ Identifiers:
   --videoId <id>             Video ID (with --youtube only)
 
 Output & Metadata Modifiers:
-  --video                    Download & keep .mp4 video alongside tagged .m4a
+  --video                    Download & keep .mp4 video alongside tagged .m4a (and .320k.m4a when lossless)
   --videoOnly                Download & keep only .mp4 video (skip .m4a conversion)
   --output <dir>             Output folder (default: OUTPUT_DIR env or D:\\Downloads)
   --auto                     Auto-select top-ranked candidates without interactive prompts
@@ -30,6 +30,12 @@ Output & Metadata Modifiers:
   --title <name>             Override track title
   --album <name>             Override album name
   --help                     Show this help message
+
+Audio Output Strategy:
+  - AAC source: remuxed losslessly (-c:a copy) to <name>.m4a (no companion file)
+  - ALAC source: remuxed losslessly (-c:a copy) to <name>.m4a + AAC 320k companion <name>.320k.m4a
+  - Other codecs (Opus/Vorbis/MP3...): encoded to ALAC 16-bit <name>.m4a + AAC 320k companion <name>.320k.m4a
+  Both files share the same base name, tags, and cover artwork.
 
 Fallback:
   Running with no CLI arguments reads ./src/info.json if it exists.
@@ -134,7 +140,7 @@ const parseCliArgs = (argv) => {
 /**
  * Detect provider, resourceType, resourceId, and optional storefront from a `--url` value.
  * @param {string} rawUrl
- * @returns {{ provider: 'spotify' | 'apple' | 'youtube', resourceType: 'track' | 'album' | 'playlist' | 'video', resourceId: string, storefront?: string }}
+ * @returns {{ provider: 'spotify' | 'apple' | 'youtube', resourceType: 'track' | 'album' | 'playlist' | 'video', resourceId: string, storefront?: string, searchHint?: string }}
  */
 const parseUrlInput = (rawUrl) => {
   const trimmed = String(rawUrl || '').trim();
@@ -164,6 +170,7 @@ const parseUrlInput = (rawUrl) => {
       resourceType: parsed.resourceType,
       resourceId: parsed.id,
       storefront: parsed.country,
+      ...(parsed.searchHint ? { searchHint: parsed.searchHint } : {}),
     };
   }
   if (ytdlService.isYoutubeUrl(trimmed)) {
@@ -199,6 +206,7 @@ const normalizeRequest = (input) => {
   let resourceType;
   let resourceId;
   let storefront;
+  let searchHint;
 
   if (hasUrl) {
     if (selectedProviders.length > 0 || identifiers.length > 0) {
@@ -209,6 +217,7 @@ const normalizeRequest = (input) => {
     resourceType = resolved.resourceType;
     resourceId = resolved.resourceId;
     storefront = resolved.storefront;
+    searchHint = resolved.searchHint;
   } else {
     if (selectedProviders.length !== 1) {
       throw new Error('Specify either --url or exactly one provider flag (--spotify, --apple, or --youtube).');
@@ -239,6 +248,7 @@ const normalizeRequest = (input) => {
       const parsedApple = itunesService.parseItunesUrl(idSpec.value);
       resourceId = parsedApple.id;
       storefront = parsedApple.country;
+      searchHint = parsedApple.searchHint;
       resourceType = idSpec.resourceType;
     } else if (provider === 'youtube') {
       if (idSpec.key !== 'videoId') {
@@ -254,6 +264,7 @@ const normalizeRequest = (input) => {
     resourceType,
     resourceId,
     ...(storefront ? { storefront } : {}),
+    ...(searchHint ? { searchHint } : {}),
     options: {
       outputDir: String(input.output || defaultOutputFolder).trim(),
       video,

@@ -1,6 +1,3 @@
-const { readFile } = require('node:fs/promises');
-const path = require('node:path');
-
 let spotifySecret = {};
 try {
   spotifySecret = require('./spotify.secret');
@@ -8,11 +5,8 @@ try {
   spotifySecret = {};
 }
 const { clientId, clientSecret } = spotifySecret;
-const { isFileExists, writeFile } = require('../helpers/fsHelper');
 const { DEFAULT_FETCH_TIMEOUT_MS, downloadCoverFromUrl: downloadCoverBuffer, getDurationDelta: computeDurationDelta } = require('../helpers/mediaHelper');
 
-const spotifyCacheFile = path.join(__dirname, '../../.cache/spotify.json');
-const spotifyResultsFile = path.join(__dirname, '../../.cache/spotifyResults.json');
 const spotifyApiBaseUrl = 'https://api.spotify.com/v1';
 
 /**
@@ -122,7 +116,6 @@ class SpotifyService {
     const expiresInMs = Number(data.expires_in || 3600) * 1000 - 10_000;
     this.spotifyCredentials.accessToken = `${data.token_type} ${data.access_token}`;
     this.spotifyCredentials.expirationDate = Date.now() + expiresInMs;
-    await writeFile(spotifyCacheFile, JSON.stringify(this.spotifyCredentials, null, 2));
   }
 
   /**
@@ -548,44 +541,45 @@ class SpotifyService {
       throw new Error(`No tracks found in Spotify playlist embed for playlist ${playlistId}`);
     }
 
-    const tracks = trackList
-      .map((entry) => {
-        const uri = String(entry.uri || '');
-        const uriMatch = uri.match(/^spotify:track:([a-zA-Z0-9]+)$/i);
-        const trackId = uriMatch ? uriMatch[1] : '';
-        const rawDuration = Number(entry.duration);
-        const durationMs = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : undefined;
-        const subtitle = String(entry.subtitle || '').trim();
-        const allArtists = subtitle
-          ? subtitle
-              .split(',')
-              .map((a) => a.trim())
-              .filter(Boolean)
-          : [];
-        const artist = allArtists[0] || subtitle;
+    const mapped = trackList.map((entry) => {
+      const uri = String(entry.uri || '');
+      const uriMatch = uri.match(/^spotify:track:([a-zA-Z0-9]+)$/i);
+      const trackId = uriMatch ? uriMatch[1] : '';
+      const rawDuration = Number(entry.duration);
+      const durationMs = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : undefined;
+      const subtitle = String(entry.subtitle || '').trim();
+      const allArtists = subtitle
+        ? subtitle
+            .split(',')
+            .map((a) => a.trim())
+            .filter(Boolean)
+        : [];
+      const artist = allArtists[0] || subtitle;
 
-        return {
-          title: String(entry.title || '').trim(),
-          artist,
-          albumArtist: undefined,
-          album: undefined,
-          releaseYear: undefined,
-          trackNumber: undefined,
-          trackCount: undefined,
-          discNumber: undefined,
-          discCount: undefined,
-          durationMs,
-          coverUrl: null,
-          genre: undefined,
-          id: trackId,
-          source: 'spotify',
-          sourceId: trackId || undefined,
-          isrc: undefined,
-          allArtists,
-          spotifyUrl: trackId ? `https://open.spotify.com/track/${trackId}` : '',
-        };
-      })
-      .filter((t) => t.title && t.artist);
+      return {
+        title: String(entry.title || '').trim(),
+        artist,
+        albumArtist: undefined,
+        album: undefined,
+        releaseYear: undefined,
+        trackNumber: undefined,
+        trackCount: undefined,
+        discNumber: undefined,
+        discCount: undefined,
+        durationMs,
+        coverUrl: null,
+        genre: undefined,
+        id: trackId,
+        source: 'spotify',
+        sourceId: trackId || undefined,
+        isrc: undefined,
+        allArtists,
+        spotifyUrl: trackId ? `https://open.spotify.com/track/${trackId}` : '',
+      };
+    });
+    const isUsable = (t) => Boolean(t.title && t.artist);
+    const tracks = mapped.filter(isUsable);
+    const unavailableTracks = mapped.flatMap((t, idx) => (isUsable(t) ? [] : [{ index: idx + 1, title: t.title || '(unavailable entry)', reason: 'missing_title_or_artist' }]));
 
     return {
       id: playlistId,
@@ -594,8 +588,8 @@ class SpotifyService {
       canonicalUrl,
       source: 'embed',
       fallbackReason,
-      skippedCount: Math.max(0, trackList.length - tracks.length),
-      unavailableTracks: [],
+      skippedCount: unavailableTracks.length,
+      unavailableTracks,
       tracks,
     };
   }
@@ -701,27 +695,78 @@ class SpotifyService {
   }
 
   /**
+   * Fetch all tracks of a Spotify album: paginate `/albums/{id}/tracks`, then batch-fetch full track
+   * objects (`/tracks?ids=`, 50 per call) so album tags and ISRCs are preserved. Order is preserved.
+   * @param {string} urlOrId
+   * @returns {Promise<{ id: string, name: string, artist: string, canonicalUrl: string, unavailableTracks: Array<{ index: number, title: string, reason: string }>, tracks: Array<TrackMetadata & { id: string, spotifyUrl: string }> }>}
+   */
+  async getAlbumByUrlOrId(urlOrId) {
+    const { albumId, canonicalUrl } = this.parseSpotifyAlbumUrl(urlOrId);
+    if (!this.hasCredentials()) {
+      throw new Error('Spotify albums require clientId/clientSecret in src/services/spotify.secret.js');
+    }
+
+    const market = encodeURIComponent((process.env.SPOTIFY_MARKET || process.env.ITUNES_COUNTRY || 'FR').trim().toUpperCase());
+    const headers = { Authorization: await this.getAccessToken(), Accept: 'application/json' };
+
+    const album = await this.fetchSpotifyJson(`${spotifyApiBaseUrl}/albums/${albumId}?market=${market}`, headers, `album ${albumId}`);
+
+    const entries = [];
+    let nextUrl = `${spotifyApiBaseUrl}/albums/${albumId}/tracks?market=${market}&limit=50`;
+    while (nextUrl) {
+      const page = await this.fetchSpotifyJson(nextUrl, headers, `album ${albumId} tracks`);
+      entries.push(...(page.items || []));
+      nextUrl = page.next;
+    }
+
+    const ids = entries.map((entry) => entry?.id).filter(Boolean);
+    const fullById = new Map();
+    for (let i = 0; i < ids.length; i += 50) {
+      const chunk = ids.slice(i, i + 50);
+      const data = await this.fetchSpotifyJson(`${spotifyApiBaseUrl}/tracks?ids=${chunk.join(',')}&market=${market}`, headers, `album ${albumId} track details`);
+      // Results come back in request order; with `market`, a relinked track may carry a different ID.
+      for (const [idx, track] of (data.tracks || []).entries()) {
+        fullById.set(chunk[idx], track);
+      }
+    }
+
+    const tracks = [];
+    const unavailableTracks = [];
+    entries.forEach((entry, idx) => {
+      const track = fullById.get(entry?.id);
+      let reason = '';
+      if (entry?.is_local || track?.is_local) {
+        reason = 'local_file';
+      } else if (!track) {
+        reason = 'non_track_or_removed';
+      } else if (track.is_playable === false) {
+        reason = `unplayable (${track.restrictions?.reason || 'market_restriction'})`;
+      }
+      if (reason) {
+        unavailableTracks.push({ index: idx + 1, title: entry?.name || '(unavailable entry)', reason });
+        return;
+      }
+      tracks.push(this.formatTrackResponse(track));
+    });
+
+    return {
+      id: String(album.id || albumId),
+      name: String(album.name || 'Spotify Album').trim(),
+      artist: String(album.artists?.[0]?.name || '').trim(),
+      canonicalUrl,
+      unavailableTracks,
+      tracks,
+    };
+  }
+
+  /**
    * @returns {Promise<void>}
    */
   async init() {
     if (!clientId || !clientSecret) {
       return;
     }
-    const isSpotifyCacheFileExists = await isFileExists(spotifyCacheFile);
-    if (isSpotifyCacheFileExists) {
-      try {
-        const spotifyCredentials = JSON.parse((await readFile(spotifyCacheFile)).toString());
-        if (spotifyCredentials.accessToken && Number(spotifyCredentials.expirationDate) > Date.now()) {
-          this.spotifyCredentials.accessToken = spotifyCredentials.accessToken;
-          this.spotifyCredentials.expirationDate = Number(spotifyCredentials.expirationDate);
-          return;
-        }
-      } catch {
-        // Ignore corrupted cache file and refresh token
-      }
-    }
-    console.log('SpotifyService:init:refreshAccessToken');
-    await this.refreshAccessToken();
+    await this.getAccessToken();
   }
 
   /**
@@ -764,7 +809,6 @@ class SpotifyService {
       'search',
     );
 
-    await writeFile(spotifyResultsFile, JSON.stringify(data, null, 2)).catch(() => {});
     const items = data.tracks?.items || [];
     return items.slice(0, 25).map((rawItem) => this.formatTrackResponse(rawItem));
   }
@@ -788,11 +832,10 @@ class SpotifyService {
    * @returns {Array<{ result: TrackMetadata, originalIndex: number, delta: DurationComparison, bucket: number }>}
    */
   rankCandidates(results, referenceDurationMs = null, referenceLabel = 'source') {
-    const refSec = Number.isFinite(referenceDurationMs) && referenceDurationMs > 0 ? referenceDurationMs / 1000 : null;
     return [...(results || [])]
       .slice(0, 25)
       .map((result, originalIndex) => {
-        const delta = this.getDurationDelta(refSec, result.durationMs, referenceLabel);
+        const delta = this.getDurationDelta(result.durationMs / 1000, referenceDurationMs, referenceLabel);
         const bucket = delta.deltaSec === null ? 1 : delta.isMismatch ? 2 : 0;
         return { result, originalIndex, delta, bucket };
       })

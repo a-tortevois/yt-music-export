@@ -1,16 +1,164 @@
+const { mkdir } = require('node:fs/promises');
 const path = require('node:path');
 
-const { extractAudioFromVideo, validateMediaFile, writeTagsToAudioFile } = require('../helpers/ffmpegHelper');
-const { publishUniqueFile, safeRemove } = require('../helpers/fsHelper');
+const { COMPACT_BITRATE_BPS, chooseAudioStrategy, convertM4aFile, detectAacEncoder, probeMediaFile, validateMediaFile, validateProducedAudio, writeTagsToAudioFile } = require('../helpers/ffmpegHelper');
+const { publishUniqueFile, publishUniqueFilePair, safeRemove } = require('../helpers/fsHelper');
 const { buildOutputStem, toFfmpegMetadata } = require('./metadataMerge');
 
 /**
  * @typedef {import('../models/types').TrackMetadata} TrackMetadata
+ * @typedef {import('../models/types').AudioReport} AudioReport
+ * @typedef {import('../models/types').TrackOutcomeStatus} TrackOutcomeStatus
+ * @typedef {import('../helpers/ffmpegHelper').MediaProbeResult} MediaProbeResult
  */
 
+const processAudioTarget = async ({ sourceInput, rawPath, taggedPath, audioArgs, expectedCodec, checkBitrate320k, showProgress, progressLabel, durationSec, coverFile, ffmpegTags, convertFn, tagFn, validateFn }) => {
+  await convertFn({ input: sourceInput, output: rawPath, audioArgs, showProgress, progressLabel, durationSec });
+
+  const postConvert = await validateFn(rawPath, { expectedCodec, sourceDurationSec: durationSec, checkBitrate320k });
+  if (!postConvert.valid) {
+    throw new Error(postConvert.error || `Post-conversion validation failed for ${rawPath}`);
+  }
+
+  await tagFn(rawPath, coverFile, ffmpegTags, taggedPath);
+
+  const postTag = await validateFn(taggedPath, { expectedCodec, sourceDurationSec: durationSec, checkBitrate320k });
+  if (!postTag.valid) {
+    throw new Error(postTag.error || `Post-tagging validation failed for ${taggedPath}`);
+  }
+
+  return { taggedPath, warnings: postTag.warnings };
+};
+
 /**
- * Produce, validate, tag (M4A only), and publish `.m4a` and/or `.mp4` outputs from temporary workspace media.
- * In `--video` mode, explicitly reports partial status if only one of the two outputs succeeds.
+ * Convert, validate, tag (via `-codec copy`), re-validate, and publish audio output(s) (`main` + optional `.320k.m4a`).
+ */
+const produceAndPublishAudioOutputs = async ({ workDir, outputDir, stem, ffmpegTags, coverFile, sourceInput, audioProbe = null, sourceFormatId = null, deps = {} }) => {
+  const convertFn = deps.convertM4aFile || convertM4aFile;
+  const tagFn = deps.writeTagsToAudioFile || writeTagsToAudioFile;
+  const validateFn = deps.validateProducedAudio || validateProducedAudio;
+  const detectEncoderFn = deps.detectAacEncoder || detectAacEncoder;
+  const probeFn = deps.probeMediaFile || probeMediaFile;
+
+  const errors = [];
+  const warnings = [];
+  /** @type {AudioReport | null} */
+  let audioReport = null;
+
+  if (!sourceInput) {
+    errors.push('M4A export failed: No audio source available to create .m4a output.');
+    return { audioFile: null, compactAudioFile: null, audioReport, errors, warnings };
+  }
+
+  const probe = audioProbe || (await probeFn(sourceInput));
+  // The .mp4 video track can outlast its audio track: compare outputs to the audio stream when its duration is known.
+  const sourceDurationSec = Number.parseFloat(probe.audioStream?.duration ?? '') || probe.durationSec;
+  const aacEncoder = await detectEncoderFn();
+  const strategy = chooseAudioStrategy(probe, { aacEncoder });
+
+  audioReport = {
+    sourceCodec: strategy.sourceCodec,
+    sourceFormatId: sourceFormatId ?? null,
+    sourceBitrate: probe.audioStream?.bit_rate ?? probe.formatBitrate ?? null,
+    sourceSampleRate: probe.audioStream?.sample_rate ?? null,
+    main: { strategy: strategy.main.mode, outputCodec: strategy.main.outputCodec, file: null },
+    compact: strategy.compact ? { outputCodec: 'aac', bitrate: COMPACT_BITRATE_BPS, file: null } : null,
+    ...(strategy.compact === null ? { compactSkippedReason: 'source_already_aac' } : {}),
+  };
+
+  await mkdir(workDir, { recursive: true });
+  const mainRaw = path.join(workDir, 'main.raw.m4a');
+  const mainTagged = path.join(workDir, 'main.tagged.m4a');
+  const compactRaw = path.join(workDir, 'compact.raw.m4a');
+  const compactTagged = path.join(workDir, 'compact.tagged.m4a');
+
+  const tasks = [
+    processAudioTarget({
+      sourceInput,
+      rawPath: mainRaw,
+      taggedPath: mainTagged,
+      audioArgs: strategy.main.audioArgs,
+      expectedCodec: strategy.main.outputCodec,
+      checkBitrate320k: false,
+      showProgress: strategy.main.mode === 'encode' && !strategy.compact,
+      progressLabel: strategy.main.mode === 'encode' ? `Encoding ${strategy.main.outputCodec.toUpperCase()}` : 'Remuxing audio',
+      durationSec: sourceDurationSec,
+      coverFile,
+      ffmpegTags,
+      convertFn,
+      tagFn,
+      validateFn,
+    }),
+  ];
+
+  if (strategy.compact) {
+    tasks.push(
+      processAudioTarget({
+        sourceInput,
+        rawPath: compactRaw,
+        taggedPath: compactTagged,
+        audioArgs: strategy.compact.audioArgs,
+        expectedCodec: strategy.compact.outputCodec,
+        checkBitrate320k: true,
+        showProgress: true,
+        progressLabel: 'Encoding AAC 320k',
+        durationSec: sourceDurationSec,
+        coverFile,
+        ffmpegTags,
+        convertFn,
+        tagFn,
+        validateFn,
+      }),
+    );
+  }
+
+  try {
+    const settled = await Promise.allSettled(tasks);
+    const mainResult = settled[0];
+    const compactResult = strategy.compact ? settled[1] : null;
+
+    if (mainResult.status === 'rejected') {
+      errors.push(`M4A export failed: ${mainResult.reason?.message || String(mainResult.reason)}`);
+      return { audioFile: null, compactAudioFile: null, audioReport, errors, warnings };
+    }
+
+    warnings.push(...mainResult.value.warnings);
+
+    if (compactResult && compactResult.status === 'fulfilled') {
+      warnings.push(...compactResult.value.warnings);
+      const [publishedMain, publishedCompact] = await publishUniqueFilePair(
+        [
+          { sourceFile: mainResult.value.taggedPath, ext: '.m4a' },
+          { sourceFile: compactResult.value.taggedPath, ext: '.320k.m4a' },
+        ],
+        outputDir,
+        stem,
+      );
+      audioReport.main.file = publishedMain;
+      if (audioReport.compact) {
+        audioReport.compact.file = publishedCompact;
+      }
+      return { audioFile: publishedMain, compactAudioFile: publishedCompact, audioReport, errors, warnings };
+    }
+
+    const publishedMain = await publishUniqueFile(mainResult.value.taggedPath, outputDir, stem, '.m4a');
+    audioReport.main.file = publishedMain;
+
+    if (compactResult && compactResult.status === 'rejected') {
+      errors.push(`Compact AAC 320k export failed: ${compactResult.reason?.message || String(compactResult.reason)}`);
+    }
+
+    return { audioFile: publishedMain, compactAudioFile: null, audioReport, errors, warnings };
+  } finally {
+    await Promise.all([safeRemove(mainRaw), safeRemove(mainTagged), safeRemove(compactRaw), safeRemove(compactTagged)]);
+  }
+};
+/**
+ * Produce, validate, tag (M4A only), and publish `.m4a` (plus optional `.320k.m4a`) and/or `.mp4` outputs.
+ * Status matrix:
+ * - `succeeded`: all expected files valid (main, compact if expected, `.mp4` if `--video`)
+ * - `partial`: main valid but compact failed, or one of `.mp4`/`.m4a` failed in `--video` mode
+ * - `failed`: main `.m4a` failed (and no `.mp4` in `--video` mode); never publishes `.320k.m4a` alone
  * @param {{
  *   workDir: string,
  *   outputDir: string,
@@ -18,39 +166,53 @@ const { buildOutputStem, toFfmpegMetadata } = require('./metadataMerge');
  *   coverFile: string | null,
  *   rawAudioFile: string | null,
  *   rawVideoFile: string | null,
+ *   audioProbe?: MediaProbeResult | null,
+ *   sourceFormatId?: string | null,
  *   video: boolean,
  *   videoOnly: boolean,
+ *   deps?: Record<string, any>,
  * }} params
- * @returns {Promise<{ audioFile: string | null, videoFile: string | null, partial: boolean, errors: string[] }>}
+ * @returns {Promise<{
+ *   audioFile: string | null,
+ *   compactAudioFile: string | null,
+ *   videoFile: string | null,
+ *   audio: AudioReport | null,
+ *   status: TrackOutcomeStatus,
+ *   partial: boolean,
+ *   errors: string[],
+ *   warnings: string[],
+ * }>}
  */
-const publishTrackOutputs = async ({ workDir, outputDir, metadata, coverFile, rawAudioFile, rawVideoFile, video, videoOnly }) => {
+const publishTrackOutputs = async ({ workDir, outputDir, metadata, coverFile, rawAudioFile, rawVideoFile, audioProbe = null, sourceFormatId = null, video, videoOnly, deps = {} }) => {
   const stem = buildOutputStem(metadata);
   const ffmpegTags = toFfmpegMetadata(metadata);
 
   let audioFile = null;
+  let compactAudioFile = null;
   let videoFile = null;
+  /** @type {AudioReport | null} */
+  let audio = null;
   const errors = [];
+  const warnings = [];
 
   if (!videoOnly) {
     try {
-      let preparedAudio = rawAudioFile;
-      if (!preparedAudio && rawVideoFile) {
-        preparedAudio = path.join(workDir, 'extracted.m4a');
-        await extractAudioFromVideo(rawVideoFile, preparedAudio);
-      }
-      if (!preparedAudio) {
-        throw new Error('No audio source available to create .m4a output.');
-      }
-
-      const taggedAudio = path.join(workDir, 'tagged.m4a');
-      await writeTagsToAudioFile(preparedAudio, coverFile, ffmpegTags, taggedAudio);
-      const validation = await validateMediaFile(taggedAudio, { requireAudio: true, requireVideo: false });
-      if (!validation.valid) {
-        throw new Error('Produced .m4a file failed ffprobe validation.');
-      }
-
-      audioFile = await publishUniqueFile(taggedAudio, outputDir, stem, '.m4a');
-      await safeRemove(taggedAudio);
+      const audioRes = await produceAndPublishAudioOutputs({
+        workDir,
+        outputDir,
+        stem,
+        ffmpegTags,
+        coverFile,
+        sourceInput: rawAudioFile || rawVideoFile,
+        audioProbe,
+        sourceFormatId,
+        deps,
+      });
+      audioFile = audioRes.audioFile;
+      compactAudioFile = audioRes.compactAudioFile;
+      audio = audioRes.audioReport;
+      errors.push(...audioRes.errors);
+      warnings.push(...audioRes.warnings);
     } catch (err) {
       errors.push(`M4A export failed: ${err?.message || String(err)}`);
     }
@@ -74,20 +236,33 @@ const publishTrackOutputs = async ({ workDir, outputDir, metadata, coverFile, ra
 
   const wantsAudio = !videoOnly;
   const wantsVideo = video || videoOnly;
-  const partial = Boolean(wantsAudio && wantsVideo && ((audioFile && !videoFile) || (!audioFile && videoFile)));
+  const expectsCompact = Boolean(wantsAudio && audio?.compact);
 
-  if (!audioFile && !videoFile) {
-    throw new Error(errors.join('; ') || 'No output files were produced.');
+  const mainOk = !wantsAudio || Boolean(audioFile);
+  const compactOk = !expectsCompact || Boolean(compactAudioFile);
+  const videoOk = !wantsVideo || Boolean(videoFile);
+
+  /** @type {TrackOutcomeStatus} */
+  let status = 'failed';
+  if (mainOk && compactOk && videoOk) {
+    status = 'succeeded';
+  } else if ((wantsAudio && audioFile) || (wantsVideo && videoFile)) {
+    status = 'partial';
   }
 
   return {
     audioFile,
+    compactAudioFile,
     videoFile,
-    partial,
+    audio,
+    status,
+    partial: status === 'partial',
     errors,
+    warnings,
   };
 };
 
 module.exports = {
+  produceAndPublishAudioOutputs,
   publishTrackOutputs,
 };

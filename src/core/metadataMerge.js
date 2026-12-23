@@ -52,9 +52,13 @@ const mergeTrackMetadata = (selectedEntry, originalSource = {}, overrides = {}) 
     source: base.source || orig.source || 'manual',
     sourceId: base.sourceId ?? orig.sourceId,
     storefront: base.storefront ?? orig.storefront,
+    collectionId: base.collectionId,
   };
 
   if (overrides.artist) {
+    if (merged.albumArtist === merged.artist) {
+      merged.albumArtist = overrides.artist.trim();
+    }
     merged.artist = overrides.artist.trim();
   }
   if (overrides.title) {
@@ -80,7 +84,7 @@ const toFfmpegMetadata = (meta) => {
   return {
     title: meta.title || undefined,
     artist: meta.artist || undefined,
-    album_artist: meta.albumArtist || meta.artist || undefined,
+    album_artist: meta.albumArtist || undefined,
     album: meta.album || undefined,
     date: meta.releaseYear,
     track: trackTag,

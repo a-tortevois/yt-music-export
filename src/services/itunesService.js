@@ -1,9 +1,5 @@
-const path = require('node:path');
-
-const { writeFile } = require('../helpers/fsHelper');
 const { DEFAULT_FETCH_TIMEOUT_MS, downloadCoverFromUrl: downloadCoverBuffer, getDurationDelta: computeDurationDelta } = require('../helpers/mediaHelper');
 
-const itunesResultsFile = path.join(__dirname, '../../.cache/itunesResults.json');
 const itunesApiBaseUrl = 'https://itunes.apple.com';
 
 /**
@@ -99,7 +95,8 @@ class ItunesService {
     const rawDiscCount = Number(item.discCount);
 
     const artist = String(item.artistName || item.collectionArtistName || '').trim();
-    const albumArtist = String(item.collectionArtistName || '').trim() || undefined;
+    // Apple only sends `collectionArtistName` when it differs from `artistName`.
+    const albumArtist = String(item.collectionArtistName || item.artistName || '').trim() || undefined;
     const album = String(item.collectionName || '').trim() || undefined;
     const genre = String(item.primaryGenreName || '').trim() || undefined;
     const resolvedStorefront = (storefront || String(item.country || '').slice(0, 2) || process.env.ITUNES_COUNTRY || 'FR').trim().toUpperCase();
@@ -118,6 +115,7 @@ class ItunesService {
       coverUrl: this.upgradeArtworkUrl(item.artworkUrl100 || item.artworkUrl60 || item.artworkUrl30),
       genre,
       source: 'itunes',
+      collectionId: item.collectionId ? String(item.collectionId) : undefined,
       sourceId: item.trackId !== undefined && item.trackId !== null ? String(item.trackId) : undefined,
       storefront: resolvedStorefront,
     };
@@ -207,7 +205,6 @@ class ItunesService {
       rawResults = Array.isArray(data.results) ? data.results.filter((item) => item.wrapperType === 'track' && item.kind === 'song') : [];
     }
 
-    await writeFile(itunesResultsFile, JSON.stringify(data, null, 2)).catch(() => {});
     return rawResults.slice(0, 25).map((rawItem) => this.cleanItunesItem(rawItem, country));
   }
 
@@ -228,7 +225,7 @@ class ItunesService {
   /**
    * Parse an Apple Music / iTunes URL or raw numeric ID into `{ id, country, resourceType, albumId? }`.
    * @param {string} input
-   * @returns {{ id: string, country: string, resourceType: 'track' | 'album' | 'unknown', albumId?: string }}
+   * @returns {{ id: string, country: string, resourceType: 'track' | 'album' | 'unknown', albumId?: string, searchHint?: string }}
    */
   parseItunesUrl(input) {
     const trimmed = String(input || '').trim();
@@ -269,6 +266,19 @@ class ItunesService {
       }
     }
 
+    // Human-readable slug, used as a text-search fallback when the ID lookup returns nothing.
+    const slugIndex = lowerSegments.findIndex((seg) => seg === 'song' || seg === 'album');
+    const slug = slugIndex !== -1 ? pathSegments[slugIndex + 1] || '' : '';
+    let searchHint = '';
+    if (slug && !/^(?:id)?\d+$/i.test(slug)) {
+      try {
+        searchHint = decodeURIComponent(slug).replace(/-+/g, ' ').trim();
+      } catch {
+        searchHint = slug.replace(/-+/g, ' ').trim();
+      }
+    }
+    const hint = searchHint ? { searchHint } : {};
+
     const trackIdParam = parsedUrl.searchParams.get('i');
     if (trackIdParam && /^\d+$/.test(trackIdParam)) {
       return {
@@ -284,6 +294,7 @@ class ItunesService {
         id: trailingId,
         country,
         resourceType: hasSongSegment ? 'track' : hasAlbumSegment ? 'album' : 'unknown',
+        ...hint,
       };
     }
 
@@ -311,7 +322,6 @@ class ItunesService {
 
     console.log('ItunesService:lookupResource:', { id: parsed.id, country, resourceType: effectiveType });
     const data = await this.fetchItunesJson(`${itunesApiBaseUrl}/lookup?${searchParams.toString()}`, 'lookup');
-    await writeFile(itunesResultsFile, JSON.stringify(data, null, 2)).catch(() => {});
 
     const allResults = Array.isArray(data.results) ? data.results : [];
     const collectionEntry = allResults.find((item) => item.wrapperType === 'collection');
@@ -352,70 +362,35 @@ class ItunesService {
 
   /**
    * Rank iTunes candidates against an optional reference duration (in ms), preserving relevance order within buckets.
+   * `preference` keeps an album on one edition: within a duration bucket, the already-chosen collection
+   * comes first, then collections named like the source album.
    * @param {TrackMetadata[]} results
    * @param {number | null | undefined} referenceDurationMs
    * @param {string} [referenceLabel]
+   * @param {{ collectionId?: string, albumName?: string } | null} [preference]
    * @returns {Array<{ result: TrackMetadata, originalIndex: number, delta: DurationComparison, bucket: number }>}
    */
-  rankCandidates(results, referenceDurationMs = null, referenceLabel = 'source') {
-    const refSec = Number.isFinite(referenceDurationMs) && referenceDurationMs > 0 ? referenceDurationMs / 1000 : null;
+  rankCandidates(results, referenceDurationMs = null, referenceLabel = 'source', preference = null) {
+    const albumKey = (name) =>
+      String(name || '')
+        .replace(/\s+-\s+(single|ep)$/i, '')
+        .trim()
+        .toLowerCase();
+    const editionRank = (result) => {
+      if (preference?.collectionId && result.collectionId === preference.collectionId) {
+        return 0;
+      }
+      return preference?.albumName && albumKey(result.album) === albumKey(preference.albumName) ? 1 : 2;
+    };
+
     return [...(results || [])]
       .slice(0, 25)
       .map((result, originalIndex) => {
-        const delta = this.getDurationDelta(refSec, result.durationMs, referenceLabel);
+        const delta = this.getDurationDelta(result.durationMs / 1000, referenceDurationMs, referenceLabel);
         const bucket = delta.deltaSec === null ? 1 : delta.isMismatch ? 2 : 0;
         return { result, originalIndex, delta, bucket };
       })
-      .sort((a, b) => a.bucket - b.bucket || a.originalIndex - b.originalIndex);
-  }
-
-  /**
-   * Log duration comparison summary for the selected track.
-   * @private
-   * @param {ItunesTags} result
-   * @param {number | null} audioDurationSec
-   * @returns {void}
-   */
-  logDurationCheck(result, audioDurationSec) {
-    const delta = this.getDurationDelta(audioDurationSec, result.durationMs);
-    if (delta.deltaSec === null) {
-      return;
-    }
-    const localStr = `${audioDurationSec.toFixed(1)}s`;
-    const storeStr = `${(result.durationMs / 1000).toFixed(1)}s`;
-    if (delta.isMismatch) {
-      console.warn(`[WARN] Duration mismatch (${delta.label}): local audio is ${localStr} vs iTunes ${storeStr}. iTunes Match may mark this track as "Uploaded" instead of "Matched".`);
-    } else {
-      console.log(`Duration check (${delta.label}): local audio ${localStr} vs iTunes ${storeStr} (OK for iTunes Match)`);
-    }
-  }
-
-  /**
-   * Prompt the user to paste an Apple Music / iTunes URL or track/album ID.
-   * @returns {Promise<string>}
-   */
-  async promptForUrlOrId() {
-    let cancelled = false;
-    const { itunesUrl } = await prompts(
-      [
-        {
-          type: 'text',
-          name: 'itunesUrl',
-          message: 'Apple Music / iTunes URL or ID:',
-        },
-      ],
-      {
-        onCancel: () => {
-          cancelled = true;
-        },
-      },
-    );
-
-    if (cancelled) {
-      throw new Error('iTunes URL input was cancelled by user.');
-    }
-
-    return String(itunesUrl || '').trim();
+      .sort((a, b) => a.bucket - b.bucket || editionRank(a.result) - editionRank(b.result) || a.originalIndex - b.originalIndex);
   }
 
   /**

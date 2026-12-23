@@ -6,7 +6,29 @@
 
 ## Overview
 
-`yt-music-export` downloads music from YouTube, converts audio to `.m4a`, and enriches tags + embedded cover artwork (`1000x1000bb.jpg` from iTunes, with Spotify fallback) for **iTunes Match** synchronization.
+`yt-music-export` downloads music from YouTube (`bestaudio`), applies a **dynamic lossless-relative-to-source** audio strategy into `.m4a` (plus an optional AAC 320 kbps companion file), and enriches tags + embedded cover artwork (`1000x1000bb.jpg` from iTunes, with Spotify fallback) for **iTunes Match** synchronization.
+
+### Audio Output Strategy
+
+| Source codec (`ffprobe`)         | Main output `<name>.m4a`                   | Companion output `<name>.320k.m4a`         |
+| -------------------------------- | ------------------------------------------ | ------------------------------------------ |
+| `aac`                            | Remux (`-c:a copy`)                        | None (source is already lossy and compact) |
+| `alac`                           | Remux (`-c:a copy`)                        | AAC 320 kbps                               |
+| Other (`opus`, `vorbis`, `mp3`…) | ALAC 16-bit (`-c:a alac -sample_fmt s16p`) | AAC 320 kbps                               |
+
+- The main `.m4a` never introduces additional lossy encoding.
+- `<name>.320k.m4a` is generated **only** when the main file is lossless (ALAC).
+- Both files share the same sanitized base name (collisions increment the pair together, e.g. `Title (1).m4a` + `Title (1).320k.m4a`), identical metadata tags, and identical embedded cover artwork.
+- Existing files are never overwritten.
+
+### Behaviour notes
+
+- Albums and playlists are written to a subfolder of the output folder (`Artist - Album`, or the playlist name). Unavailable or local tracks are reported as `skipped`, and one failing track does not stop the batch.
+- Spotify albums require API credentials. Playlists can fall back to the public embed page (about 100 tracks, no ISRC).
+- Within an album, the same iTunes edition is preferred for every track.
+- If an Apple Music ID lookup returns nothing, the URL slug is searched; `--auto` never substitutes a different ID.
+- Duration differences are shown as candidate minus reference (`+6.0s` = longer). A mismatch above 2.5 s after download prompts you (or only warns with `--auto`).
+- The final summary splits tracks into `succeeded`, `partial` (an expected file is missing), `skipped` and `failed`.
 
 Optional environment variables:
 
@@ -23,6 +45,14 @@ module.exports = {
   clientId: '<YOUR_CLIENT_ID>',
   clientSecret: '<YOUR_CLIENT_SECRET>',
 };
+```
+
+## Install & test
+
+```bash
+npm install
+npm test      # unit + integration tests (integration needs ffmpeg/ffprobe)
+npm run lint
 ```
 
 ## Run

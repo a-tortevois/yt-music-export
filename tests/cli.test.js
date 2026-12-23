@@ -41,12 +41,14 @@ describe('cli/args parseCliArgs & validation matrix', () => {
       resourceType: 'track',
       resourceId: '6833042676',
       storefront: 'FR',
+      searchHint: 'set me free hangin on',
     });
     assert.deepEqual(parseUrlInput('https://music.apple.com/fr/album/set-me-free-hangin-on-single/6833042675'), {
       provider: 'apple',
       resourceType: 'album',
       resourceId: '6833042675',
       storefront: 'FR',
+      searchHint: 'set me free hangin on single',
     });
     assert.deepEqual(parseUrlInput('https://www.youtube.com/watch?v=iGd8YFtWvEE'), {
       provider: 'youtube',
