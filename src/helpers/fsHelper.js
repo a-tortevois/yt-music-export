@@ -2,11 +2,16 @@ const fs = require('node:fs');
 const { access, copyFile, mkdir, mkdtemp, readdir, rm, stat, writeFile } = require('node:fs/promises');
 const path = require('node:path');
 
+const { createLock } = require('./lockHelper');
+const { warn } = require('./logger');
 const { INVALID_FILENAME_CHARS, TRAILING_DOTS_AND_SPACES, WHITESPACE_RUN, WINDOWS_RESERVED_NAMES } = require('./patterns');
 
 /** Default root of the temporary workspaces. */
 const defaultCacheRoot = path.join(__dirname, '../../.cache');
 const WORKSPACE_PREFIX = 'track-';
+/** Output subfolders: best quality, and compact AAC version. */
+const RAW_DIR = 'raw';
+const COMPACT_DIR = '320k';
 
 /**
  * @param {string} targetPath
@@ -18,7 +23,7 @@ const isFileExists = async (targetPath) => {
     return stats.isFile();
   } catch (err) {
     if (err.code !== 'ENOENT') {
-      console.error(err);
+      warn(err);
     }
     return false;
   }
@@ -60,7 +65,7 @@ const removeWorkspace = async (workDir) => {
   try {
     await safeRemove(workDir);
   } catch (err) {
-    console.warn(`[WARN] Could not remove temporary folder ${workDir}: ${err?.message || err}`);
+    warn(`[WARN] Could not remove temporary folder ${workDir}: ${err?.message || err}`);
   }
 };
 
@@ -115,24 +120,23 @@ const sanitizeFileName = (name) => {
 };
 
 /**
- * Resolve non-colliding destination paths in `outputDir` for a tuple of extensions sharing the same base stem.
- * Picks the smallest `n` for which ALL `<base>[ (n)]<ext>` paths are free.
+ * Resolve non-colliding destination paths for files sharing the same base stem, in one or several folders.
+ * Picks the smallest `n` for which ALL `<dir>/<base>[ (n)]<ext>` paths are free.
  * Applies Windows filename sanitization and full-path length limits.
- * @param {string} outputDir
+ * @param {Array<{ dir: string, ext: string }>} targets Extensions include the leading dot
  * @param {string} baseName
- * @param {string[]} extensions Including leading dot (e.g. ['.m4a', '.320k.m4a'])
  * @param {(candidatePath: string) => Promise<boolean>} [existsFn]
  * @returns {Promise<string[]>}
  */
-const resolveUniqueFilePairPaths = async (outputDir, baseName, extensions, existsFn = isFileExists) => {
-  if (!Array.isArray(extensions) || extensions.length === 0) {
-    throw new Error('At least one extension must be provided.');
+const resolveUniqueFilePaths = async (targets, baseName, existsFn = isFileExists) => {
+  if (!Array.isArray(targets) || targets.length === 0) {
+    throw new Error('At least one target must be provided.');
   }
 
   const cleanBase = sanitizeFileName(baseName) || 'export';
-  const normalizedExts = extensions.map((ext) => (ext.startsWith('.') ? ext : `.${ext}`));
-  const longestExtLength = Math.max(...normalizedExts.map((ext) => ext.length));
-  const pathBudget = Math.max(16, 248 - String(outputDir || '').length - longestExtLength - 8);
+  const longestExtLength = Math.max(...targets.map(({ ext }) => ext.length));
+  const longestDirLength = Math.max(...targets.map(({ dir }) => dir.length));
+  const pathBudget = Math.max(16, 248 - longestDirLength - longestExtLength - 8);
   const maxStemLength = Math.max(16, Math.min(180 - longestExtLength, pathBudget));
 
   const truncatedBase = cleanBase.slice(0, maxStemLength).replace(TRAILING_DOTS_AND_SPACES, '').trim() || 'export';
@@ -140,7 +144,7 @@ const resolveUniqueFilePairPaths = async (outputDir, baseName, extensions, exist
   let counter = 0;
   while (counter < 10_000) {
     const suffix = counter === 0 ? '' : ` (${counter})`;
-    const candidates = normalizedExts.map((ext) => path.join(outputDir, `${truncatedBase}${suffix}${ext}`));
+    const candidates = targets.map(({ dir, ext }) => path.join(dir, `${truncatedBase}${suffix}${ext}`));
     const existsChecks = await Promise.all(candidates.map((candidate) => existsFn(candidate)));
     if (existsChecks.every((exists) => !exists)) {
       return candidates;
@@ -148,57 +152,42 @@ const resolveUniqueFilePairPaths = async (outputDir, baseName, extensions, exist
     counter += 1;
   }
 
-  throw new Error(`Unable to resolve unique filenames for "${truncatedBase}" in ${outputDir}`);
+  throw new Error(`Unable to resolve unique filenames for "${truncatedBase}" in ${targets.map(({ dir }) => dir).join(', ')}`);
 };
 
-/**
- * Copy a validated file into `outputDir` without overwriting existing files.
- * @param {string} sourceFile
- * @param {string} outputDir
- * @param {string} baseName
- * @param {string} ext
- * @returns {Promise<string>}
- */
-const publishUniqueFile = async (sourceFile, outputDir, baseName, ext) => {
-  await mkdir(outputDir, { recursive: true });
-  const [destination] = await resolveUniqueFilePairPaths(outputDir, baseName, [ext]);
-  await copyFile(sourceFile, destination, fs.constants.COPYFILE_EXCL);
-  return destination;
-};
+/** Tracks finishing together may want the same name: choose and copy one group at a time. */
+const publicationLock = createLock();
 
 /**
- * Copy a group of validated files into `outputDir` atomically under the same resolved base stem.
- * @param {Array<{ sourceFile: string, ext: string }>} items
- * @param {string} outputDir
+ * Copy a group of validated files under the same resolved base stem, all or nothing, without overwriting.
+ * @param {Array<{ sourceFile: string, dir: string, ext: string }>} items
  * @param {string} baseName
  * @returns {Promise<string[]>}
  */
-const publishUniqueFilePair = async (items, outputDir, baseName) => {
-  await mkdir(outputDir, { recursive: true });
-  const destinations = await resolveUniqueFilePairPaths(
-    outputDir,
-    baseName,
-    items.map((item) => item.ext),
-  );
-  const copies = await Promise.allSettled(items.map((item, idx) => copyFile(item.sourceFile, destinations[idx], fs.constants.COPYFILE_EXCL)));
-  const failure = copies.find((copy) => copy.status === 'rejected');
-  if (failure) {
-    // Never leave half a pair behind: remove only the files this call created.
-    await Promise.all(destinations.filter((_, idx) => copies[idx].status === 'fulfilled').map((destination) => safeRemove(destination)));
-    throw failure.reason;
-  }
-  return destinations;
-};
+const publishUniqueFiles = (items, baseName) =>
+  publicationLock(async () => {
+    await Promise.all(items.map(({ dir }) => mkdir(dir, { recursive: true })));
+    const destinations = await resolveUniqueFilePaths(items, baseName);
+    const copies = await Promise.allSettled(items.map((item, idx) => copyFile(item.sourceFile, destinations[idx], fs.constants.COPYFILE_EXCL)));
+    const failure = copies.find((copy) => copy.status === 'rejected');
+    if (failure) {
+      // Never leave half a group behind: remove only the files this call created.
+      await Promise.all(destinations.filter((_, idx) => copies[idx].status === 'fulfilled').map((destination) => safeRemove(destination)));
+      throw failure.reason;
+    }
+    return destinations;
+  });
 
 module.exports = {
+  COMPACT_DIR,
+  RAW_DIR,
   createTempWorkspace,
   defaultCacheRoot,
   isFileExists,
-  publishUniqueFile,
-  publishUniqueFilePair,
+  publishUniqueFiles,
   removeStaleWorkspaces,
   removeWorkspace,
-  resolveUniqueFilePairPaths,
+  resolveUniqueFilePaths,
   safeRemove,
   sanitizeFileName,
   writeFile: _writeFile,

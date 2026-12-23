@@ -1,8 +1,11 @@
 const assert = require('node:assert/strict');
+const { mkdtemp, readFile, rm, writeFile } = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
 const { describe, it } = require('node:test');
 
 const { NoAudioStreamError, buildM4aArgs, buildMetadataArgs, chooseAudioStrategy } = require('../src/helpers/ffmpegHelper');
-const { resolveUniqueFilePairPaths, sanitizeFileName } = require('../src/helpers/fsHelper');
+const { publishUniqueFiles, resolveUniqueFilePaths, sanitizeFileName } = require('../src/helpers/fsHelper');
 const { getDurationDelta, msToReadableString, secToReadableString } = require('../src/helpers/mediaHelper');
 const { toPositiveNumber } = require('../src/helpers/textHelper');
 
@@ -18,32 +21,44 @@ describe('fsHelper.sanitizeFileName', () => {
     assert.equal(sanitizeFileName(''), '');
   });
 
-  it('resolves Windows filename collisions non-destructively via auto-increment', async () => {
-    const existing = new Set(['C:\\Music\\Track.m4a', 'C:\\Music\\Track (1).m4a']);
-    const [resolved] = await resolveUniqueFilePairPaths('C:\\Music', 'Track', ['.m4a'], async (p) => existing.has(p));
-    assert.match(resolved, /Track \(2\)\.m4a$/);
+  const pair = [
+    { dir: 'C:\\Music\\raw', ext: '.m4a' },
+    { dir: 'C:\\Music\\320k', ext: '.m4a' },
+  ];
+
+  it('gives both folders the same name, free in each of them', async () => {
+    const resolve = (...existing) => resolveUniqueFilePaths(pair, 'Title', async (p) => existing.includes(p));
+    const named = (name) => [`C:\\Music\\raw\\${name}.m4a`, `C:\\Music\\320k\\${name}.m4a`];
+    assert.deepEqual(await resolve(), named('Title'));
+    assert.deepEqual(await resolve('C:\\Music\\raw\\Title.m4a'), named('Title (1)'));
+    assert.deepEqual(await resolve('C:\\Music\\320k\\Title.m4a'), named('Title (1)'));
+    assert.deepEqual(await resolve('C:\\Music\\raw\\Title.m4a', 'C:\\Music\\320k\\Title (1).m4a'), named('Title (2)'));
   });
 
-  it('resolves pair collisions atomically so main and .320k.m4a always share the same base name', async () => {
-    const onlyMainExists = new Set(['C:\\Music\\Title.m4a']);
-    const pair1 = await resolveUniqueFilePairPaths('C:\\Music', 'Title', ['.m4a', '.320k.m4a'], async (p) => onlyMainExists.has(p));
-    assert.deepEqual(pair1, ['C:\\Music\\Title (1).m4a', 'C:\\Music\\Title (1).320k.m4a']);
-
-    const onlyCompactExists = new Set(['C:\\Music\\Title.320k.m4a']);
-    const pair2 = await resolveUniqueFilePairPaths('C:\\Music', 'Title', ['.m4a', '.320k.m4a'], async (p) => onlyCompactExists.has(p));
-    assert.deepEqual(pair2, ['C:\\Music\\Title (1).m4a', 'C:\\Music\\Title (1).320k.m4a']);
-
-    const mixedExists = new Set(['C:\\Music\\Title.m4a', 'C:\\Music\\Title (1).320k.m4a']);
-    const pair3 = await resolveUniqueFilePairPaths('C:\\Music', 'Title', ['.m4a', '.320k.m4a'], async (p) => mixedExists.has(p));
-    assert.deepEqual(pair3, ['C:\\Music\\Title (2).m4a', 'C:\\Music\\Title (2).320k.m4a']);
+  it('sanitizes the base name and enforces Windows path length bounds on the longest folder', async () => {
+    const longDir = `C:\\Music\\${'d'.repeat(120)}`;
+    const [rawPath, longPath] = await resolveUniqueFilePaths([pair[0], { dir: longDir, ext: '.m4a' }], `${'A'.repeat(300)}:*?`, async () => false);
+    assert.ok(longPath.length <= 255);
+    assert.equal(path.basename(rawPath), path.basename(longPath));
   });
 
-  it('sanitizes base name and enforces Windows path length bounds on paired files', async () => {
-    const longTitle = 'A'.repeat(250);
-    const [mainPath, compactPath] = await resolveUniqueFilePairPaths('C:\\Music', `${longTitle}:*?`, ['.m4a', '.320k.m4a'], async () => false);
-    assert.ok(mainPath.length <= 248);
-    assert.ok(compactPath.length <= 248);
-    assert.equal(mainPath.replace(/\.m4a$/, ''), compactPath.replace(/\.320k\.m4a$/, ''));
+  it('gives different names to files published at the same time', async (t) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'yt-publish-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const publish = async (content) => {
+      const sourceFile = path.join(dir, content);
+      await writeFile(sourceFile, content);
+      return publishUniqueFiles(
+        ['raw', '320k'].map((name) => ({ sourceFile, dir: path.join(dir, name), ext: '.m4a' })),
+        'Same',
+      );
+    };
+    const published = await Promise.all(['one', 'two', 'three'].map(publish));
+    assert.equal(new Set(published.flat()).size, 6);
+    for (const [index, content] of ['one', 'two', 'three'].entries()) {
+      const contents = await Promise.all(published[index].map((file) => readFile(file, 'utf8')));
+      assert.deepEqual(contents, [content, content]);
+    }
   });
 });
 

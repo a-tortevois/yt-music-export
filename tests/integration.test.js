@@ -60,7 +60,7 @@ const readFullProbe = async (filePath) => {
 };
 
 describe('integration: dynamic audio strategy & dual output with real ffmpeg', () => {
-  it('AAC source produces a single .m4a with bit-identical audio stream hash and no .320k.m4a', async () => {
+  it('AAC source is copied to raw/ and 320k/ with a bit-identical audio stream', async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'yt-int-aac-'));
     const workDir = path.join(tmpRoot, 'work');
     const outputDir = path.join(tmpRoot, 'out');
@@ -84,8 +84,6 @@ describe('integration: dynamic audio strategy & dual output with real ffmpeg', (
       });
 
       assert.equal(res.status, 'succeeded');
-      assert.ok(res.audioFile);
-      assert.equal(res.compactAudioFile, null);
       assert.equal(res.audio.sourceCodec, 'aac');
       assert.equal(res.audio.sourceFormatId, '140');
       assert.equal(res.audio.main.strategy, 'remux');
@@ -93,19 +91,16 @@ describe('integration: dynamic audio strategy & dual output with real ffmpeg', (
       assert.equal(res.audio.compact, null);
       assert.equal(res.audio.compactSkippedReason, 'source_already_aac');
 
-      const outFiles = await readdir(outputDir);
-      assert.equal(outFiles.length, 1);
-      assert.match(outFiles[0], /\.m4a$/);
-      assert.equal(outFiles[0].includes('.320k.'), false);
-
-      const outputHash = await getCompressedAudioStreamHash(res.audioFile);
-      assert.equal(outputHash, sourceHash);
+      assert.deepEqual([res.audioFile, res.compactAudioFile], [path.join(outputDir, 'raw', '01 Artist - Song.m4a'), path.join(outputDir, '320k', '01 Artist - Song.m4a')]);
+      for (const file of [res.audioFile, res.compactAudioFile]) {
+        assert.equal(await getCompressedAudioStreamHash(file), sourceHash);
+      }
     } finally {
       await rm(tmpRoot, { recursive: true, force: true });
     }
   });
 
-  it('Opus source produces ALAC s16p .m4a and AAC 320k .320k.m4a with matching duration, identical tags, and cover artwork', async () => {
+  it('Opus source produces ALAC s16p in raw/ and AAC 320k in 320k/ with matching duration, identical tags, and cover artwork', async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'yt-int-opus-'));
     const workDir = path.join(tmpRoot, 'work');
     const outputDir = path.join(tmpRoot, 'out');
@@ -117,6 +112,7 @@ describe('integration: dynamic audio strategy & dual output with real ffmpeg', (
       const res = await publishTrackOutputs({
         workDir,
         outputDir,
+        subfolder: 'Artist X - Album Y',
         metadata: { title: 'Opus Track', artist: 'Artist X', album: 'Album Y', releaseYear: 2023, trackNumber: 2, trackCount: 8, genre: 'Electronic' },
         coverFile,
         rawAudioFile: rawOpus,
@@ -137,9 +133,8 @@ describe('integration: dynamic audio strategy & dual output with real ffmpeg', (
       assert.equal(res.audio.compact.outputCodec, 'aac');
       assert.equal(res.audio.compact.bitrate, 320000);
 
-      const mainBase = path.basename(res.audioFile, '.m4a');
-      const compactBase = path.basename(res.compactAudioFile, '.320k.m4a');
-      assert.equal(mainBase, compactBase);
+      const name = path.join('Artist X - Album Y', '02 Artist X - Opus Track.m4a');
+      assert.deepEqual([res.audioFile, res.compactAudioFile], [path.join(outputDir, 'raw', name), path.join(outputDir, '320k', name)]);
 
       const mainProbe = await readFullProbe(res.audioFile);
       const compactProbe = await readFullProbe(res.compactAudioFile);
@@ -169,7 +164,7 @@ describe('integration: dynamic audio strategy & dual output with real ffmpeg', (
     }
   });
 
-  it('--video mode with AAC track produces .mp4 + .m4a and no .320k.m4a via full pipeline', async () => {
+  it('--video mode with AAC track produces the .mp4 at the root and the .m4a in both folders via full pipeline', async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'yt-int-video-'));
     const cacheRoot = path.join(tmpRoot, 'cache');
     const outputDir = path.join(tmpRoot, 'out');
@@ -221,9 +216,11 @@ describe('integration: dynamic audio strategy & dual output with real ffmpeg', (
       assert.equal(report.summary.succeeded.length, 1);
       const track = report.tracks[0];
       assert.equal(track.status, 'succeeded');
-      assert.ok(track.producedFiles.audioFile);
-      assert.equal(track.producedFiles.compactAudioFile, null);
-      assert.ok(track.producedFiles.videoFile);
+      assert.deepEqual(track.producedFiles, {
+        audioFile: path.join(outputDir, 'raw', 'Artist V - Video Track.m4a'),
+        compactAudioFile: path.join(outputDir, '320k', 'Artist V - Video Track.m4a'),
+        videoFile: path.join(outputDir, 'Artist V - Video Track.mp4'),
+      });
       assert.equal(track.audio.sourceCodec, 'aac');
       assert.equal(track.audio.main.strategy, 'remux');
       assert.equal(track.audio.compact, null);
@@ -310,16 +307,13 @@ describe('integration: dynamic audio strategy & dual output with real ffmpeg', (
       assert.equal(res.audio.main.file, res.audioFile);
       assert.equal(res.audio.compact.file, null);
 
-      const outFiles = await readdir(outputDir);
-      assert.equal(outFiles.length, 1);
-      assert.match(outFiles[0], /\.m4a$/);
-      assert.equal(outFiles[0].includes('.320k.'), false);
+      assert.deepEqual(await readdir(outputDir, { recursive: true }), ['raw', path.join('raw', 'Artist - Partial Track.m4a')]);
     } finally {
       await rm(tmpRoot, { recursive: true, force: true });
     }
   });
 
-  it('publishes neither .m4a nor .320k.m4a when main conversion fails (even if compact succeeds)', async () => {
+  it('publishes nothing when main conversion fails (even if compact succeeds)', async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'yt-int-main-fail-'));
     const workDir = path.join(tmpRoot, 'work');
     const outputDir = path.join(tmpRoot, 'out');

@@ -1,3 +1,4 @@
+const { log } = require('../helpers/logger');
 const { SEARCH_LIMIT, rankByDuration } = require('../helpers/mediaHelper');
 const { createNetworkError, fetchWithRetry, urlHasHostname } = require('../helpers/networkHelper');
 const { APPLE_HOSTNAME, APPLE_ID, ARTWORK_SIZE_SUFFIX, NUMERIC_ID, RELEASE_TYPE_SUFFIX, SLUG_SEPARATOR, STOREFRONT_CODE } = require('../helpers/patterns');
@@ -136,7 +137,7 @@ class ItunesService {
       limit: String(SEARCH_LIMIT),
     });
 
-    console.log('ItunesService:searchForItem:', { query: term, country });
+    log('ItunesService:searchForItem:', { query: term, country });
     return this.fetchItunesJson(`${itunesApiBaseUrl}/search?${searchParams.toString()}`, 'search');
   }
 
@@ -162,7 +163,7 @@ class ItunesService {
 
     if (rawResults.length === 0 && cleanAlbum && (cleanTrack || cleanArtist)) {
       const fallbackTerms = [cleanArtist, cleanTrack].filter(Boolean);
-      console.log('ItunesService:searchForItem: retrying without album filter');
+      log('ItunesService:searchForItem: retrying without album filter');
       data = await this.fetchSearch(fallbackTerms.join(' '), country);
       rawResults = Array.isArray(data.results) ? data.results.filter((item) => item.wrapperType === 'track' && item.kind === 'song') : [];
     }
@@ -277,7 +278,7 @@ class ItunesService {
       limit: effectiveType === 'album' ? '200' : '50',
     });
 
-    console.log('ItunesService:lookupResource:', { id: parsed.id, country, resourceType: effectiveType });
+    log('ItunesService:lookupResource:', { id: parsed.id, country, resourceType: effectiveType });
     const data = await this.fetchItunesJson(`${itunesApiBaseUrl}/lookup?${searchParams.toString()}`, 'lookup');
 
     const allResults = Array.isArray(data.results) ? data.results : [];

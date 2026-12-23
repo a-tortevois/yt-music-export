@@ -8,6 +8,7 @@ try {
   }
 }
 const { clientId, clientSecret } = spotifySecret;
+const { log, warn } = require('../helpers/logger');
 const { SEARCH_LIMIT, rankByDuration } = require('../helpers/mediaHelper');
 const { createNetworkError, fetchWithRetry, fetchWithTimeout, urlHasHostname } = require('../helpers/networkHelper');
 const { EMBED_NEXT_DATA, SPOTIFY_BARE_ID, SPOTIFY_HOSTNAME, SPOTIFY_ID, SPOTIFY_URI_SCHEME, spotifyPathPattern, spotifyUriPattern } = require('../helpers/patterns');
@@ -72,7 +73,7 @@ class SpotifyService {
     if (this.spotifyCredentials.expirationDate > Date.now()) {
       return this.spotifyCredentials.accessToken;
     }
-    console.log('SpotifyService:getAccessToken:refreshAccessToken');
+    log('SpotifyService:getAccessToken:refreshAccessToken');
     await this.refreshAccessToken();
     return this.spotifyCredentials.accessToken;
   }
@@ -285,7 +286,7 @@ class SpotifyService {
     const { id: trackId, canonicalUrl } = this.parseSpotifyUrl(urlOrId, 'track');
 
     if (!this.hasCredentials()) {
-      console.warn('[WARN] Spotify clientId/clientSecret not configured in src/services/spotify.secret.js. Falling back to limited Spotify oEmbed metadata.');
+      warn('[WARN] Spotify clientId/clientSecret not configured in src/services/spotify.secret.js. Falling back to limited Spotify oEmbed metadata.');
       const fallback = await this.fetchTrackOembedFallback(canonicalUrl);
       return { id: trackId, sourceId: trackId, ...fallback };
     }
@@ -381,7 +382,7 @@ class SpotifyService {
 
     if (!this.hasCredentials()) {
       const reason = 'missing clientId/clientSecret in src/services/spotify.secret.js';
-      console.warn('[WARN] Spotify clientId/clientSecret not configured in src/services/spotify.secret.js. Falling back to Spotify embed playlist data (max ~100 tracks, no ISRC).');
+      warn('[WARN] Spotify clientId/clientSecret not configured in src/services/spotify.secret.js. Falling back to Spotify embed playlist data (max ~100 tracks, no ISRC).');
       return this.fetchPlaylistEmbedFallback(playlistId, canonicalUrl, reason);
     }
 
@@ -394,14 +395,14 @@ class SpotifyService {
       if (err.status !== 404 && err.status !== 403) {
         throw err;
       }
-      console.warn(`[WARN] Spotify API returned ${err.status} for playlist ${playlistId} (common for editorial/algorithmic playlists). Falling back to Spotify embed data.`);
+      warn(`[WARN] Spotify API returned ${err.status} for playlist ${playlistId} (common for editorial/algorithmic playlists). Falling back to Spotify embed data.`);
       return this.fetchPlaylistEmbedFallback(playlistId, canonicalUrl, `Spotify API returned ${err.status}`);
     }
 
     // `tracks` / `track` were renamed `items` / `item` in February 2026; both forms are accepted.
     let page = playlistData.items ?? playlistData.tracks;
     if (!Array.isArray(page?.items)) {
-      console.warn(`[WARN] Spotify API returned no contents for playlist ${playlistId}. Falling back to Spotify embed data.`);
+      warn(`[WARN] Spotify API returned no contents for playlist ${playlistId}. Falling back to Spotify embed data.`);
       return this.fetchPlaylistEmbedFallback(playlistId, canonicalUrl, 'Spotify API returned no playlist contents');
     }
 
@@ -552,7 +553,7 @@ class SpotifyService {
       market,
       limit: String(SEARCH_LIMIT),
     });
-    console.log('SpotifyService:searchForItem:', { query: queryParts.join(' '), market });
+    log('SpotifyService:searchForItem:', { query: queryParts.join(' '), market });
 
     const headers = await this.getAuthHeaders();
     const search = () => this.fetchSpotifyJson(`${spotifyApiBaseUrl}/search?${searchParams.toString()}`, headers, 'search');

@@ -2,6 +2,7 @@ const { readFile } = require('node:fs/promises');
 const path = require('node:path');
 
 const { parseUrlInput } = require('../core/urlInput');
+const { DEFAULT_JOBS, MAX_JOBS } = require('../core/jobQueue');
 const { itunesService } = require('../services/itunesService');
 const { spotifyService } = require('../services/spotifyService');
 const { ytdlService } = require('../services/youtubeDownloadService');
@@ -24,10 +25,12 @@ Identifiers:
   --videoId <id>             Video ID (with --youtube only)
 
 Output & Metadata Modifiers:
-  --video                    Download & keep .mp4 video alongside tagged .m4a (and .320k.m4a when lossless)
+  --video                    Download & keep .mp4 video alongside the tagged .m4a files
   --videoOnly                Download & keep only .mp4 video (skip .m4a conversion)
   --output <dir>             Output folder (default: OUTPUT_DIR env or D:\\Downloads)
   --auto                     Auto-select top-ranked candidates without interactive prompts
+  --jobs <n>                 Tracks downloaded and encoded at the same time, 1 to ${MAX_JOBS} (default: ${DEFAULT_JOBS})
+  --force                    With --file: export again the tracks already exported to the output folder
   --artist <name>            Override artist name
   --title <name>             Override track title
   --album <name>             Override album name
@@ -39,19 +42,19 @@ Batch File:
   Example: node ./src/index.js --file "examples/mixed.txt" --auto
 
 Audio Output Strategy:
-  - AAC source: remuxed losslessly (-c:a copy) to <name>.m4a (no companion file)
-  - ALAC source: remuxed losslessly (-c:a copy) to <name>.m4a + AAC 320k companion <name>.320k.m4a
-  - Other codecs (Opus/Vorbis/MP3...): encoded to ALAC 16-bit <name>.m4a + AAC 320k companion <name>.320k.m4a
-  Both files share the same base name, tags, and cover artwork.
+  Every track is written as raw/<name>.m4a and 320k/<name>.m4a, with the same tags and cover artwork.
+  - AAC source: remuxed losslessly (-c:a copy), same file in both folders
+  - ALAC source: remuxed losslessly (-c:a copy) in raw/, AAC 320k in 320k/
+  - Other codecs (Opus/Vorbis/MP3...): ALAC 16-bit in raw/, AAC 320k in 320k/
 
 Fallback:
   Running with no CLI arguments reads ./src/info.json if it exists.
 `;
 
-const ALLOWED_FLAGS = new Set(['url', 'spotify', 'youtube', 'apple', 'trackId', 'albumId', 'playlistId', 'videoId', 'file', 'video', 'videoOnly', 'output', 'auto', 'artist', 'title', 'album', 'help']);
+const ALLOWED_FLAGS = new Set(['url', 'spotify', 'youtube', 'apple', 'trackId', 'albumId', 'playlistId', 'videoId', 'file', 'video', 'videoOnly', 'output', 'auto', 'jobs', 'force', 'artist', 'title', 'album', 'help']);
 
-const BOOLEAN_FLAGS = new Set(['spotify', 'youtube', 'apple', 'video', 'videoOnly', 'auto', 'help']);
-const VALUE_FLAGS = new Set(['url', 'trackId', 'albumId', 'playlistId', 'videoId', 'file', 'output', 'artist', 'title', 'album']);
+const BOOLEAN_FLAGS = new Set(['spotify', 'youtube', 'apple', 'video', 'videoOnly', 'auto', 'force', 'help']);
+const VALUE_FLAGS = new Set(['url', 'trackId', 'albumId', 'playlistId', 'videoId', 'file', 'output', 'jobs', 'artist', 'title', 'album']);
 
 /**
  * Parse raw CLI arguments strictly according to the CLI specification.
@@ -73,6 +76,8 @@ const VALUE_FLAGS = new Set(['url', 'trackId', 'albumId', 'playlistId', 'videoId
  *   videoOnly: boolean,
  *   output: string,
  *   auto: boolean,
+ *   jobs: string,
+ *   force: boolean,
  *   artist: string,
  *   title: string,
  *   album: string,
@@ -95,6 +100,8 @@ const parseCliArgs = (argv) => {
     videoOnly: false,
     output: '',
     auto: false,
+    jobs: '',
+    force: false,
     artist: '',
     title: '',
     album: '',
@@ -168,11 +175,18 @@ const normalizeRequest = (input) => {
     input.videoId ? { key: 'videoId', resourceType: 'video', value: String(input.videoId).trim() } : null,
   ].filter(Boolean);
 
+  const jobs = Number(input.jobs || DEFAULT_JOBS);
+  if (!Number.isInteger(jobs) || jobs < 1 || jobs > MAX_JOBS) {
+    throw new Error(`--jobs must be a whole number from 1 to ${MAX_JOBS} (got "${input.jobs}").`);
+  }
+
   const options = {
     outputDir: String(input.output || defaultOutputFolder).trim(),
     video,
     videoOnly,
     auto: Boolean(input.auto),
+    jobs,
+    force: Boolean(input.force),
     overrides: {
       artist: String(input.artist || '').trim(),
       title: String(input.title || '').trim(),
@@ -189,6 +203,10 @@ const normalizeRequest = (input) => {
       throw new Error('--file cannot be combined with --artist, --title or --album: one override would apply to every track.');
     }
     return { file: path.resolve(file), options };
+  }
+
+  if (options.force) {
+    throw new Error('--force only applies to --file: other inputs are always exported.');
   }
 
   let provider;

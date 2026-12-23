@@ -1,3 +1,5 @@
+const { warn } = require('./logger');
+
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 /** Waits before each retry. Rate limits need longer ones when the server gives no `Retry-After`. */
 const RETRY_DELAYS_MS = [1_000, 3_000];
@@ -77,7 +79,7 @@ const fetchWithRetry = async (url, init, failureLabel, rateLimitStatuses = [429]
       }
       reason = err.message;
     }
-    console.warn(`[WARN] ${reason}. Retrying in ${delayMs / 1000}s...`);
+    warn(`[WARN] ${reason}. Retrying in ${delayMs / 1000}s...`);
     await new Promise((resolve) => setTimeout(resolve, delayMs));
   }
 };

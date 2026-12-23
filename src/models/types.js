@@ -11,6 +11,8 @@
  * @property {boolean} video
  * @property {boolean} videoOnly
  * @property {boolean} auto
+ * @property {number} [jobs] Tracks downloaded and encoded at the same time
+ * @property {boolean} [force] File batches: export again what the history lists as done
  * @property {{ artist: string, title: string, album: string }} overrides
  */
 
@@ -52,6 +54,7 @@
  * @property {number} ignored Blank and comment lines
  * @property {number} invalid
  * @property {number} duplicate Lines repeating an earlier resource
+ * @property {number} alreadyExported Tracks skipped because an earlier run exported them
  * @property {Record<string, number>} breakdown Count of lines per "provider resourceType"
  * @property {Array<{ line: number, tracks: number, collectionName?: string }>} tracksPerLine Expanded album/playlist lines
  */

@@ -1,11 +1,15 @@
 const https = require('node:https');
 
 const { writeFile } = require('./fsHelper');
+const { log } = require('./logger');
 const { estimateMatch } = require('./matchHelper');
 const { DEFAULT_FETCH_TIMEOUT_MS } = require('./networkHelper');
 const { HTTPS_URL } = require('./patterns');
 
+/** Candidates further than this are marked `[!]` and listed after the others. */
 const DURATION_WARN_THRESHOLD_SEC = 2.5;
+/** The user is asked about a video further than this from the selected entry. */
+const DURATION_ASK_THRESHOLD_SEC = 1;
 /** Maximum candidates returned by a text search and displayed to the user. */
 const SEARCH_LIMIT = 25;
 
@@ -160,11 +164,12 @@ const downloadCoverFromUrl = async (coverFile, coverUrl) => {
   }
 
   await writeFile(coverFile, buffer);
-  console.log('Cover image downloaded successfully');
+  log('Cover image downloaded successfully');
   return coverFile;
 };
 
 module.exports = {
+  DURATION_ASK_THRESHOLD_SEC,
   SEARCH_LIMIT,
   downloadCoverFromUrl,
   getDurationDelta,

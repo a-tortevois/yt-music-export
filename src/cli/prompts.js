@@ -114,6 +114,8 @@ const createCliPromptAdapter = () => ({
       choices.push({ title: '[Fallback] Enter a Spotify track URL / ID for metadata...', value: { type: 'spotify_fallback' } });
     }
 
+    choices.push({ title: '[Cover] Keep original metadata, use the cover of an Apple Music / Spotify URL or ID...', value: { type: 'cover_url' } });
+
     if (allowBack) {
       choices.push({ title: '[Back] Keep current entry', value: { type: 'back' } });
     }
@@ -142,6 +144,10 @@ const createCliPromptAdapter = () => ({
     if (selected.type === 'manual_url') {
       const urlOrId = await askOne({ type: 'text', name: 'itunesUrl', message: 'Apple Music / iTunes URL or ID:' }, 'iTunes URL input was cancelled by user.');
       return { action: 'manual_url', urlOrId: String(urlOrId || '').trim() };
+    }
+    if (selected.type === 'cover_url') {
+      const urlOrId = await askOne({ type: 'text', name: 'coverUrl', message: 'Apple Music / Spotify URL or ID of the cover:' }, 'Cover URL input was cancelled by user.');
+      return { action: 'cover_url', urlOrId: String(urlOrId || '').trim() };
     }
     return { action: selected.type };
   },
@@ -260,17 +266,17 @@ const createCliPromptAdapter = () => ({
   },
 
   /**
-   * Handle post-download ffprobe duration mismatch.
+   * Handle a duration mismatch, from the duration announced by YouTube or (after the download) from ffprobe.
    */
-  async handleDurationMismatch({ delta, canRematch = false, matchScore = null, videoMatchScore = null }) {
-    const rematchChoices = canRematch ? [{ title: "[Re-match] Search iTunes again using the file's duration", value: 'rematch' }] : [];
+  async handleDurationMismatch({ delta, canRematch = false, matchScore = null, videoMatchScore = null, isDownloaded = true }) {
+    const rematchChoices = canRematch ? [{ title: `[Re-match] Search iTunes again using the ${isDownloaded ? 'file' : 'video'}'s duration`, value: 'rematch' }] : [];
     return askOne(
       {
         type: 'select',
         name: 'action',
-        message: `Downloaded file duration mismatch (${delta.displayText}) - entry match ${formatMatchScore(matchScore)}, video match ${formatMatchScore(videoMatchScore)}. Choose how to proceed:`,
+        message: `${isDownloaded ? 'Downloaded file' : 'YouTube video'} duration mismatch (${delta.displayText}) - entry match ${formatMatchScore(matchScore)}, video match ${formatMatchScore(videoMatchScore)}. Choose how to proceed:`,
         choices: [
-          { title: '[Continue] Keep downloaded file and proceed with tagging/export', value: 'continue' },
+          { title: isDownloaded ? '[Continue] Keep downloaded file and proceed with tagging/export' : '[Continue] Keep this video and download it', value: 'continue' },
           ...rematchChoices,
           { title: '[Retry] Pick a different YouTube video', value: 'reselect_video' },
           { title: '[Pass] Skip this track', value: 'skip_track' },

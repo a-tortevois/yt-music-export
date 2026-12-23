@@ -1,3 +1,5 @@
+const { isInBackground } = require('./logger');
+
 /**
  * @typedef {object} ProgressBarOptions
  * @property {number} [width]
@@ -10,13 +12,14 @@
 const clampPercent = (percent) => Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
 
 /**
- * Create a lightweight, dependency-free terminal progress bar.
+ * Create a lightweight, dependency-free terminal progress bar. Background work shows none.
  * @param {string} initialLabel
  * @param {ProgressBarOptions} [options]
  */
 const createProgressBar = (initialLabel, options = {}) => {
   const width = options.width ?? 28;
   const isTTY = Boolean(process.stdout.isTTY);
+  const isSilent = isInBackground();
 
   let label = initialLabel;
   let lastPercent = -1;
@@ -65,6 +68,9 @@ const createProgressBar = (initialLabel, options = {}) => {
     }
     const clamped = clampPercent(percent);
     lastPercent = clamped;
+    if (isSilent) {
+      return;
+    }
 
     if (isTTY) {
       process.stdout.write(`\r\x1b[2K${formatLine(clamped, details)}`);
@@ -93,7 +99,7 @@ const createProgressBar = (initialLabel, options = {}) => {
    * @param {string} [details]
    */
   const complete = (details = '') => {
-    if (finished) {
+    if (finished || isSilent) {
       return;
     }
     if (isTTY) {

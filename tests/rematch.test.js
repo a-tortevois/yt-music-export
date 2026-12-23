@@ -8,7 +8,7 @@ const { runPipeline } = require('../src/core/pipeline');
 const { execCommand } = require('../src/helpers/processHelper');
 const { itunesService } = require('../src/services/itunesService');
 
-// The downloaded file lasts 2s: the "Long" entry mismatches it, the "Short" one matches it.
+// The video lasts 2s: the "Long" entry mismatches it, the "Short" one matches it.
 const entries = [
   { title: 'Song (Long)', artist: 'A', durationMs: 10_000, sourceId: '1', source: 'itunes' },
   { title: 'Song (Short)', artist: 'A', durationMs: 2_000, sourceId: '2', source: 'itunes' },
@@ -32,8 +32,8 @@ const runScenario = async ({ auto = false, onRematch }) => {
       async selectYoutubeCandidate({ candidates }) {
         return { action: 'select', candidate: candidates[0] };
       },
-      async handleDurationMismatch({ canRematch }) {
-        assert.equal(canRematch, true);
+      async handleDurationMismatch({ canRematch, isDownloaded }) {
+        assert.deepEqual([canRematch, isDownloaded, calls.downloads], [true, false, 0]);
         calls.mismatches += 1;
         return calls.mismatches === 1 ? 'rematch' : 'continue';
       },
@@ -78,8 +78,8 @@ const runScenario = async ({ auto = false, onRematch }) => {
   }
 };
 
-describe('iTunes re-match after a duration mismatch', () => {
-  it('tags the downloaded file with the new entry without downloading again', async () => {
+describe('iTunes re-match on a duration mismatch', () => {
+  it('settles the mismatch before the only download', async () => {
     const { track, calls } = await runScenario({ onRematch: (ranked) => ({ action: 'select', item: ranked[0].result }) });
 
     assert.equal(track.status, 'succeeded');

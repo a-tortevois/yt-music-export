@@ -2,6 +2,7 @@ const { mkdir, readFile, readdir } = require('node:fs/promises');
 const path = require('node:path');
 
 const { isFileExists, safeRemove } = require('../helpers/fsHelper');
+const { log, warn } = require('../helpers/logger');
 const { estimateVideoMatch } = require('../helpers/matchHelper');
 const { SEARCH_LIMIT, getDurationDelta } = require('../helpers/mediaHelper');
 const { fetchWithTimeout, urlHasHostname } = require('../helpers/networkHelper');
@@ -131,7 +132,7 @@ class YoutubeDownloadService {
 
     const searchTasks = [];
     if (cleanIsrc) {
-      console.log(`-- Searching YouTube by ISRC (${cleanIsrc})`);
+      log(`-- Searching YouTube by ISRC (${cleanIsrc})`);
       searchTasks.push(
         this.runYoutubeSearch(`ytsearch5:${cleanIsrc}`).then(
           (items) => ({ ok: true, items }),
@@ -140,7 +141,7 @@ class YoutubeDownloadService {
       );
     }
     if (textQuery) {
-      console.log(`-- Searching YouTube by metadata (${textQuery})`);
+      log(`-- Searching YouTube by metadata (${textQuery})`);
       searchTasks.push(
         this.runYoutubeSearch(`ytsearch${SEARCH_LIMIT}:${textQuery}`).then(
           (items) => ({ ok: true, items }),
@@ -158,7 +159,7 @@ class YoutubeDownloadService {
     const batches = settled.filter((r) => r.ok).map((r) => r.items);
     for (const r of settled) {
       if (!r.ok) {
-        console.warn(`[WARN] Partial YouTube search failed: ${r.err?.message || r.err}`);
+        warn(`[WARN] Partial YouTube search failed: ${r.err?.message || r.err}`);
       }
     }
     const deduped = new Map();
@@ -337,24 +338,24 @@ class YoutubeDownloadService {
     try {
       response = await fetchWithTimeout(oembedUrl, { method: 'GET' }, 'YouTube oEmbed network error');
     } catch (err) {
-      console.warn(`[WARN] ${err.message}. Continuing with yt-dlp.`);
+      warn(`[WARN] ${err.message}. Continuing with yt-dlp.`);
       return emptyMetadata;
     }
     if (response.status === 404 || response.status === 400) {
       throw new Error(`YouTube video not found or invalid URL (${response.status}): ${videoUrl}`);
     }
     if (response.status === 401 || response.status === 403) {
-      console.warn(`[WARN] YouTube oEmbed unavailable (${response.status} - embedding may be disabled). Falling back to yt-dlp metadata.`);
+      warn(`[WARN] YouTube oEmbed unavailable (${response.status} - embedding may be disabled). Falling back to yt-dlp metadata.`);
       return emptyMetadata;
     }
     if (!response.ok) {
-      console.warn(`[WARN] YouTube oEmbed request failed (${response.status} ${response.statusText}). Continuing with yt-dlp.`);
+      warn(`[WARN] YouTube oEmbed request failed (${response.status} ${response.statusText}). Continuing with yt-dlp.`);
       return emptyMetadata;
     }
 
     const data = await response.json();
     const parsed = this.parseTitleAndAuthor(data.title, data.author_name);
-    console.log('YouTube oEmbed:', { rawTitle: parsed.rawTitle, authorName: parsed.authorName, artist: parsed.artist, title: parsed.title });
+    log('YouTube oEmbed:', { rawTitle: parsed.rawTitle, authorName: parsed.authorName, artist: parsed.artist, title: parsed.title });
     return parsed;
   }
   /**
@@ -427,7 +428,7 @@ class YoutubeDownloadService {
       if (uniqueNormalized.size > 1) {
         const details = layers.map((layer) => `${layer.source}="${layer.value}"`).join(' vs ');
         const warning = `[WARN] Metadata mismatch for "${field}": ${details} -> keeping "${winner.value}" (from ${winner.source})`;
-        console.warn(warning);
+        warn(warning);
         warnings.push(warning);
       }
     }
@@ -491,7 +492,7 @@ class YoutubeDownloadService {
           const trimmed = line.trim();
           if (trimmed && YTDLP_WARNING_LINE.test(trimmed)) {
             progressBar.clearLine();
-            console.warn(trimmed);
+            warn(trimmed);
           }
         },
       });
@@ -519,7 +520,7 @@ class YoutubeDownloadService {
       const stdout = await execCommand('yt-dlp', args);
       ytInfo = JSON.parse(stdout);
     } catch (err) {
-      console.warn(`[WARN] yt-dlp metadata probe failed (${err?.message || err}). Continuing with oEmbed metadata.`);
+      warn(`[WARN] yt-dlp metadata probe failed (${err?.message || err}). Continuing with oEmbed metadata.`);
     }
 
     const ytDlp = this.extractStructuredMetadata(ytInfo);
@@ -631,7 +632,7 @@ class YoutubeDownloadService {
     const { videoUrl, outputTemplate } = await this.prepareDownload(videoIdOrUrl, workDir, prefix);
     const args = ['--no-playlist', '--force-overwrites', '--write-info-json', '-f', 'bestaudio/best', '-o', outputTemplate, videoUrl];
 
-    console.log(`-- Downloading best quality audio from YouTube via yt-dlp (${videoUrl})`);
+    log(`-- Downloading best quality audio from YouTube via yt-dlp (${videoUrl})`);
     await this.runYtDlp(args);
 
     const { metadata: ytDlpMetadata, formatId: sourceFormatId } = await this.readAndCleanupInfoJson(workDir, prefix);
@@ -665,7 +666,7 @@ class YoutubeDownloadService {
       videoUrl,
     ];
 
-    console.log(`-- Downloading best quality video from YouTube via yt-dlp (${videoUrl})`);
+    log(`-- Downloading best quality video from YouTube via yt-dlp (${videoUrl})`);
     await this.runYtDlp(args);
 
     const { metadata: ytDlpMetadata, formatId: sourceFormatId } = await this.readAndCleanupInfoJson(workDir, prefix);

@@ -110,6 +110,20 @@ describe('cli/prompts formatting', () => {
   });
 });
 
+describe('cli --jobs and --force', () => {
+  const normalize = (...argv) => normalizeRequest(parseCliArgs(argv));
+
+  it('validates --jobs and limits --force to files', () => {
+    const { options } = normalize('--file', 'a.txt', '--jobs', '5', '--force');
+    assert.deepEqual([options.jobs, options.force], [5, true]);
+    assert.equal(normalize('--file', 'a.txt').options.jobs, 3);
+    for (const value of ['0', '9', '2.5', 'many']) {
+      assert.throws(() => normalize('--file', 'a.txt', '--jobs', value), /--jobs must be/, value);
+    }
+    assert.throws(() => normalize('--youtube', '--videoId', 'iGd8YFtWvEE', '--force'), /only applies to --file/);
+  });
+});
+
 describe('cli --file', () => {
   const normalize = (...argv) => normalizeRequest(parseCliArgs(argv));
 

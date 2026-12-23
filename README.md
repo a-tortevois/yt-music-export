@@ -6,30 +6,32 @@
 
 ## Overview
 
-`yt-music-export` downloads music from YouTube (`bestaudio`), applies a **dynamic lossless-relative-to-source** audio strategy into `.m4a` (plus an optional AAC 320 kbps companion file), and enriches tags + embedded cover artwork (`1000x1000bb.jpg` from iTunes, with Spotify fallback) for **iTunes Match** synchronization.
+`yt-music-export` downloads music from YouTube (`bestaudio`), applies a **dynamic lossless-relative-to-source** audio strategy into `.m4a` (best quality in `raw/`, compact version in `320k/`), and enriches tags + embedded cover artwork (`1000x1000bb.jpg` from iTunes, with Spotify fallback) for **iTunes Match** synchronization.
 
 ### Audio Output Strategy
 
-| Source codec (`ffprobe`)         | Main output `<name>.m4a`                   | Companion output `<name>.320k.m4a`         |
-| -------------------------------- | ------------------------------------------ | ------------------------------------------ |
-| `aac`                            | Remux (`-c:a copy`)                        | None (source is already lossy and compact) |
-| `alac`                           | Remux (`-c:a copy`)                        | AAC 320 kbps                               |
-| Other (`opus`, `vorbis`, `mp3`…) | ALAC 16-bit (`-c:a alac -sample_fmt s16p`) | AAC 320 kbps                               |
+| Source codec (`ffprobe`)         | `raw/<name>.m4a`                           | `320k/<name>.m4a`                                             |
+| -------------------------------- | ------------------------------------------ | ------------------------------------------------------------- |
+| `aac`                            | Remux (`-c:a copy`)                        | Same file, not re-encoded (its bitrate can be below 320 kbps) |
+| `alac`                           | Remux (`-c:a copy`)                        | AAC 320 kbps                                                  |
+| Other (`opus`, `vorbis`, `mp3`…) | ALAC 16-bit (`-c:a alac -sample_fmt s16p`) | AAC 320 kbps                                                  |
 
-- The main `.m4a` never introduces additional lossy encoding.
-- `<name>.320k.m4a` is generated **only** when the main file is lossless (ALAC).
-- Both files share the same sanitized base name (collisions increment the pair together, e.g. `Title (1).m4a` + `Title (1).320k.m4a`), identical metadata tags, and identical embedded cover artwork.
+- The file in `raw/` never introduces additional lossy encoding.
+- Both files share the same name (collisions increment both, e.g. `Title (1).m4a`), metadata tags and embedded cover artwork.
+- Videos (`--video`, `--videoOnly`) are written directly in the output folder.
 - Existing files are never overwritten.
 
 ### Behaviour notes
 
-- Albums and playlists are written to a subfolder of the output folder (`Artist - Album`, or the playlist name). Unavailable or local tracks are reported as `skipped`, and one failing track does not stop the batch.
+- **Background work**: you answer the menus one track after the other while the previous tracks are downloaded and encoded, 3 at a time (`--jobs`). The first searches of the next 3 tracks are prepared in advance. Finished tracks are listed between two menus. If a background track needs an answer, it is asked after the menus of the current track.
+- Albums and playlists are written to a subfolder (`Artist - Album`, or the playlist name) of `raw/` and `320k/`. Unavailable or local tracks are reported as `skipped`, and one failing track does not stop the batch.
 - Spotify albums require API credentials. Playlists can fall back to the public embed page (about 100 tracks, no ISRC).
 - Within an album, the same iTunes edition is preferred for every track.
 - If an Apple Music ID lookup returns nothing, the URL slug is searched; `--auto` never substitutes a different ID.
-- Duration differences are shown as candidate minus reference (`+6.0s` = longer). A mismatch above 2.5 s after download prompts you (or only warns with `--auto`): keep the file, search iTunes again with the file's duration as reference (no re-download), pick another video, or skip the track.
+- Duration differences are shown as candidate minus reference (`+6.0s` = longer). Above 2.5 s, a choice is marked `[!]` and listed after the others. Above 1 s, you are asked before the download (from the duration announced by YouTube) whether to keep the video, search iTunes again with its duration as reference, pick another video, or skip the track. `ffprobe` checks the downloaded file, and you are asked again only about something new: a mismatch YouTube did not announce, or a file more than 1 s away from the duration you accepted. `--auto` only warns.
+- **[Cover]** in the iTunes menu keeps the original metadata and takes only the cover of an Apple Music / iTunes or Spotify track or album, given its URL or ID (all digits: iTunes, otherwise a Spotify track).
 - **Match estimate**: iTunes, Spotify and YouTube choices end with the duration difference and a 0-100% estimate, e.g. `4:08 (+0.3s vs. Spotify entry) - 98%`. It combines title (50), artist (30) and duration (20); `n/a` means nothing could be compared. Similarity is Sørensen-Dice on letter pairs, and a version word on one side only (live, remix, karaoke…) lowers it. Clearly wrong entries are listed last, and `--auto` rejects them and keeps the original metadata. The thresholds are at the top of `src/helpers/matchHelper.js`.
-- Ctrl+C or Esc in a prompt stops the whole run: the remaining tracks are reported as skipped. Use `[Pass]` to skip one track.
+- Ctrl+C or Esc in a prompt stops the questions: the tracks already decided are still exported, the remaining ones are reported as skipped. Use `[Pass]` to skip one track.
 - Rate limits and server errors from iTunes and Spotify are retried twice.
 - The final summary splits tracks into `succeeded`, `partial` (an expected file is missing), `skipped` and `failed`.
 
@@ -99,6 +101,8 @@ Accepted CLI flags:
 - `--videoOnly`: Keep only `.mp4` video (no `.m4a` conversion or tagging)
 - `--output <dir>`: Output folder (defaults to `OUTPUT_DIR` env var or `D:\Downloads`)
 - `--auto`: Auto-select top-ranked candidates without interactive prompts
+- `--jobs <n>`: Tracks downloaded and encoded at the same time, 1 to 8 (default 3)
+- `--force`: With `--file`, export again the tracks already exported
 - `--artist <name>`, `--title <name>`, `--album <name>`: Manual metadata overrides
 - `--help`: Display help
 
@@ -127,9 +131,9 @@ One entry per line, UTF-8. Blank lines and lines starting with `#` or `//` are i
 - Albums and playlists expand into their tracks when their line is reached, into the usual subfolder. A line that fails (network error, unavailable album...) does not stop the batch.
 - **Duplicates** are processed once (`duplicate_of_line_<n>`), whether two lines name the same resource or the same track appears in several albums or playlists. The same song from two providers (a Spotify link and a YouTube link) is **not** detected and is exported twice.
 - Without Spotify credentials, track and playlist lines use the limited public data (as with `--url`), and album lines fail with `spotify_credentials_missing`.
-- `--video`, `--videoOnly`, `--output` and `--auto` apply to every track. `--file` cannot be combined with another input or with `--artist`, `--title` or `--album`.
+- `--video`, `--videoOnly`, `--output`, `--jobs` and `--auto` apply to every track. `--file` cannot be combined with another input or with `--artist`, `--title` or `--album`.
 - The final summary adds line counts and the failed and skipped lines with their line numbers.
-- **Re-running** a file has no memory of the previous run: tracks already exported are exported again as `Title (1).m4a`. To retry, keep only the failed lines.
+- **Re-running** a file skips the tracks already exported to the same output folder and mode, so an interrupted run resumes where it stopped. They are listed in `.yt-music-export.json` in the output folder. A track is exported again if one of its files was deleted or renamed (moving it between the output folder, `raw/` and `320k/` is fine), or with `--force`.
 
 ### Option 2: `./src/info.json` (no-argument fallback)
 
@@ -150,6 +154,8 @@ When invoked with no CLI parameters (`npm start`), `./src/info.json` is used if 
   "videoOnly": false,
   "output": "",
   "auto": false,
+  "jobs": 3,
+  "force": false,
   "artist": "",
   "title": "",
   "album": ""

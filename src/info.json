@@ -11,6 +11,8 @@
   "videoOnly": false,
   "output": "",
   "auto": false,
+  "jobs": 3,
+  "force": false,
   "artist": "",
   "title": "",
   "album": ""
