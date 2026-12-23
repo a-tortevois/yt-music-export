@@ -1,7 +1,7 @@
 const { readFile } = require('node:fs/promises');
 
 const { parseInputList } = require('../core/batch/inputList');
-const { LINE_BREAK } = require('../helpers/patterns');
+const { LINE_BREAK } = require('../models/patterns');
 
 /**
  * Read a `--file` batch input. Fails before any processing when there is nothing to process.

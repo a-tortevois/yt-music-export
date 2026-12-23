@@ -1,10 +1,5 @@
+const { MAX_RETRY_AFTER_MS, RATE_LIMIT_RETRY_DELAYS_MS, REQUEST_TIMEOUT_MS, RETRY_DELAYS_MS } = require('../config');
 const { warn } = require('./logger');
-
-const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
-/** Waits before each retry. Rate limits need longer ones when the server gives no `Retry-After`. */
-const RETRY_DELAYS_MS = [1_000, 3_000];
-const RATE_LIMIT_DELAYS_MS = [5_000, 20_000];
-const MAX_RETRY_AFTER_MS = 30_000;
 
 /**
  * Create an Error for a failed request, with its HTTP status when there is one.
@@ -33,7 +28,7 @@ const createNetworkError = (message, meta = {}) => {
  */
 const fetchWithTimeout = async (url, init, failureLabel) => {
   try {
-    return await fetch(url, { ...init, signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS) });
+    return await fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   } catch (err) {
     throw createNetworkError(`${failureLabel}: ${err?.message || String(err)}`, { cause: err });
   }
@@ -70,7 +65,7 @@ const fetchWithRetry = async (url, init, failureLabel, rateLimitStatuses = [429]
       if (!canRetry || !(isRateLimit || response.status >= 500) || (retryAfterMs ?? 0) > MAX_RETRY_AFTER_MS) {
         return response;
       }
-      delayMs = retryAfterMs ?? (isRateLimit ? RATE_LIMIT_DELAYS_MS[attempt] : delayMs);
+      delayMs = retryAfterMs ?? (isRateLimit ? RATE_LIMIT_RETRY_DELAYS_MS[attempt] : delayMs);
       reason = `HTTP ${response.status}`;
       await response.body?.cancel();
     } catch (err) {
@@ -99,7 +94,6 @@ const urlHasHostname = (input, hostnamePattern) => {
 };
 
 module.exports = {
-  DEFAULT_FETCH_TIMEOUT_MS,
   createNetworkError,
   fetchWithRetry,
   fetchWithTimeout,

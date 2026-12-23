@@ -1,15 +1,14 @@
-const { APOSTROPHES, ARTIST_SEPARATOR, COMBINING_MARKS, FEATURED_ARTIST, LATIN_LETTER, NEUTRAL_VERSION, NON_LATIN_LETTER, NON_WORD_CHARS, TITLE_SUFFIX, VERSION_WORDS } = require('./patterns');
-
-/** Starting values: tune them here if good matches are rejected or bad ones accepted. */
-const WEIGHTS = { title: 50, artist: 30, duration: 20 };
-const MIN_TITLE_SIMILARITY = 0.4;
-const MIN_ARTIST_SIMILARITY = 0.3;
-const MIN_SCORE = 50;
-const VERSION_MISMATCH_FACTOR = 0.6;
-/** Part of the title similarity that also compares suffixes ("- I. Allegro", "(Part 2)"). */
-const SUFFIX_WEIGHT = 0.1;
-const FULL_DURATION_SCORE_SEC = 2.5;
-const ZERO_DURATION_SCORE_SEC = 15;
+const {
+  MATCH_FULL_SCORE_MAX_GAP_SEC,
+  MATCH_TITLE_SUFFIX_WEIGHT,
+  MATCH_VERSION_MISMATCH_FACTOR,
+  MATCH_WEIGHTS,
+  MATCH_ZERO_SCORE_MIN_GAP_SEC,
+  MIN_MATCH_ARTIST_SIMILARITY,
+  MIN_MATCH_SCORE,
+  MIN_MATCH_TITLE_SIMILARITY,
+} = require('../config');
+const { APOSTROPHES, ARTIST_SEPARATOR, COMBINING_MARKS, FEATURED_ARTIST, LATIN_LETTER, NEUTRAL_VERSION, NON_LATIN_LETTER, NON_WORD_CHARS, TITLE_SUFFIX, VERSION_WORDS } = require('../models/patterns');
 
 /**
  * @typedef {object} MatchReference
@@ -107,8 +106,8 @@ const titleSimilarity = (a, b) => {
     return null;
   }
   const full = textSimilarity(left.full, right.full) ?? base;
-  const similarity = (1 - SUFFIX_WEIGHT) * base + SUFFIX_WEIGHT * full;
-  return sameVersions(left.versions, right.versions) ? similarity : similarity * VERSION_MISMATCH_FACTOR;
+  const similarity = (1 - MATCH_TITLE_SUFFIX_WEIGHT) * base + MATCH_TITLE_SUFFIX_WEIGHT * full;
+  return sameVersions(left.versions, right.versions) ? similarity : similarity * MATCH_VERSION_MISMATCH_FACTOR;
 };
 
 const splitArtists = (name) => [name, ...String(name || '').split(ARTIST_SEPARATOR)].map((part) => String(part || '').trim()).filter(Boolean);
@@ -126,14 +125,14 @@ const durationSimilarity = (candidateMs, referenceMs) => {
     return null;
   }
   const gapSec = Math.abs(candidateMs - referenceMs) / 1000;
-  return Math.max(0, Math.min(1, (ZERO_DURATION_SCORE_SEC - gapSec) / (ZERO_DURATION_SCORE_SEC - FULL_DURATION_SCORE_SEC)));
+  return Math.max(0, Math.min(1, (MATCH_ZERO_SCORE_MIN_GAP_SEC - gapSec) / (MATCH_ZERO_SCORE_MIN_GAP_SEC - MATCH_FULL_SCORE_MAX_GAP_SEC)));
 };
 
 /** Weighted mean of the known parts. */
 const weightedMean = (parts) => {
   const known = Object.entries(parts).filter(([, value]) => value !== null);
-  const weight = known.reduce((sum, [key]) => sum + WEIGHTS[key], 0);
-  return weight > 0 ? known.reduce((sum, [key, value]) => sum + WEIGHTS[key] * value, 0) / weight : null;
+  const weight = known.reduce((sum, [key]) => sum + MATCH_WEIGHTS[key], 0);
+  return weight > 0 ? known.reduce((sum, [key, value]) => sum + MATCH_WEIGHTS[key] * value, 0) / weight : null;
 };
 
 const toEstimate = (title, artist, duration) => {
@@ -153,7 +152,7 @@ const estimateMatch = (candidate, reference) => {
   const title = titleSimilarity(candidate.title, reference.title);
   const artist = artistSimilarity(candidate.artist, reference);
   const estimate = toEstimate(title, artist, durationSimilarity(candidate.durationMs, reference.durationMs));
-  const clearlyWrong = (title !== null && title < MIN_TITLE_SIMILARITY) || (artist !== null && artist < MIN_ARTIST_SIMILARITY) || (estimate.score !== null && estimate.score < MIN_SCORE);
+  const clearlyWrong = (title !== null && title < MIN_MATCH_TITLE_SIMILARITY) || (artist !== null && artist < MIN_MATCH_ARTIST_SIMILARITY) || (estimate.score !== null && estimate.score < MIN_MATCH_SCORE);
   return { ...estimate, clearlyWrong };
 };
 
@@ -183,7 +182,7 @@ const estimateVideoMatch = (video, reference) => {
 
   let title = containment(parseTitle(reference.title).base, text);
   if (title !== null && !sameVersions(versionsIn(text), versionsIn(wantedText))) {
-    title *= VERSION_MISMATCH_FACTOR;
+    title *= MATCH_VERSION_MISMATCH_FACTOR;
   }
   const artists = [reference.artist, ...(reference.allArtists || [])].map((name) => containment(name, text)).filter((value) => value !== null);
   const artist = artists.length > 0 ? Math.max(...artists) : null;

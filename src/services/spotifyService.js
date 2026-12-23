@@ -8,18 +8,15 @@ try {
   }
 }
 const { clientId, clientSecret } = spotifySecret;
+const { DEFAULT_COUNTRY_CODE, MAX_SEARCH_RESULTS, SPOTIFY_API_BASE_URL, SPOTIFY_FALLBACK_SEARCH_LIMIT } = require('../config');
 const { log, warn } = require('../helpers/logger');
-const { SEARCH_LIMIT, rankByDuration } = require('../helpers/mediaHelper');
+const { rankByDuration } = require('../helpers/mediaHelper');
 const { createNetworkError, fetchWithRetry, fetchWithTimeout, urlHasHostname } = require('../helpers/networkHelper');
-const { EMBED_NEXT_DATA, SPOTIFY_BARE_ID, SPOTIFY_HOSTNAME, SPOTIFY_ID, SPOTIFY_URI_SCHEME, spotifyPathPattern, spotifyUriPattern } = require('../helpers/patterns');
 const { toPositiveNumber } = require('../helpers/textHelper');
-
-const spotifyApiBaseUrl = 'https://api.spotify.com/v1';
-/** Documented search maximum since February 2026; some apps still accept more. */
-const REDUCED_SEARCH_LIMIT = 10;
+const { EMBED_NEXT_DATA, SPOTIFY_BARE_ID, SPOTIFY_HOSTNAME, SPOTIFY_ID, SPOTIFY_URI_SCHEME, spotifyPathPattern, spotifyUriPattern } = require('../models/patterns');
 
 /** @returns {string} */
-const getMarket = () => (process.env.SPOTIFY_MARKET || process.env.ITUNES_COUNTRY || 'FR').trim().toUpperCase();
+const getMarket = () => (process.env.SPOTIFY_MARKET || process.env.ITUNES_COUNTRY || DEFAULT_COUNTRY_CODE).trim().toUpperCase();
 
 /**
  * @typedef {import('../models/types').TrackMetadata} TrackMetadata
@@ -292,7 +289,7 @@ class SpotifyService {
     }
 
     const headers = await this.getAuthHeaders();
-    const data = await this.fetchSpotifyJson(`${spotifyApiBaseUrl}/tracks/${trackId}?market=${encodeURIComponent(getMarket())}`, headers, `track ${trackId}`);
+    const data = await this.fetchSpotifyJson(`${SPOTIFY_API_BASE_URL}/tracks/${trackId}?market=${encodeURIComponent(getMarket())}`, headers, `track ${trackId}`);
 
     return {
       ...this.formatTrackResponse(data),
@@ -390,7 +387,7 @@ class SpotifyService {
 
     let playlistData;
     try {
-      playlistData = await this.fetchSpotifyJson(`${spotifyApiBaseUrl}/playlists/${playlistId}?market=${encodeURIComponent(getMarket())}`, headers, `playlist ${playlistId}`);
+      playlistData = await this.fetchSpotifyJson(`${SPOTIFY_API_BASE_URL}/playlists/${playlistId}?market=${encodeURIComponent(getMarket())}`, headers, `playlist ${playlistId}`);
     } catch (err) {
       if (err.status !== 404 && err.status !== 403) {
         throw err;
@@ -466,10 +463,10 @@ class SpotifyService {
     const market = encodeURIComponent(getMarket());
     const headers = await this.getAuthHeaders();
 
-    const album = await this.fetchSpotifyJson(`${spotifyApiBaseUrl}/albums/${albumId}?market=${market}`, headers, `album ${albumId}`);
+    const album = await this.fetchSpotifyJson(`${SPOTIFY_API_BASE_URL}/albums/${albumId}?market=${market}`, headers, `album ${albumId}`);
 
     const entries = [];
-    let nextUrl = `${spotifyApiBaseUrl}/albums/${albumId}/tracks?market=${market}&limit=50`;
+    let nextUrl = `${SPOTIFY_API_BASE_URL}/albums/${albumId}/tracks?market=${market}&limit=50`;
     while (nextUrl) {
       const page = await this.fetchSpotifyJson(nextUrl, headers, `album ${albumId} tracks`);
       entries.push(...(page.items || []));
@@ -480,7 +477,7 @@ class SpotifyService {
     const fullById = new Map();
     for (let i = 0; i < ids.length; i += 50) {
       const chunk = ids.slice(i, i + 50);
-      const data = await this.fetchSpotifyJson(`${spotifyApiBaseUrl}/tracks?ids=${chunk.join(',')}&market=${market}`, headers, `album ${albumId} track details`);
+      const data = await this.fetchSpotifyJson(`${SPOTIFY_API_BASE_URL}/tracks?ids=${chunk.join(',')}&market=${market}`, headers, `album ${albumId} track details`);
       // Results come back in request order; with `market`, a relinked track may carry a different ID.
       for (const [idx, track] of (data.tracks || []).entries()) {
         fullById.set(chunk[idx], track);
@@ -551,17 +548,17 @@ class SpotifyService {
       q: queryParts.join(' '),
       type: 'track',
       market,
-      limit: String(SEARCH_LIMIT),
+      limit: String(MAX_SEARCH_RESULTS),
     });
     log('SpotifyService:searchForItem:', { query: queryParts.join(' '), market });
 
     const headers = await this.getAuthHeaders();
-    const search = () => this.fetchSpotifyJson(`${spotifyApiBaseUrl}/search?${searchParams.toString()}`, headers, 'search');
+    const search = () => this.fetchSpotifyJson(`${SPOTIFY_API_BASE_URL}/search?${searchParams.toString()}`, headers, 'search');
     const data = await search().catch((err) => {
       if (err.status !== 400) {
         throw err;
       }
-      searchParams.set('limit', String(REDUCED_SEARCH_LIMIT));
+      searchParams.set('limit', String(SPOTIFY_FALLBACK_SEARCH_LIMIT));
       return search();
     });
 

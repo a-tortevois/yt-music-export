@@ -1,17 +1,10 @@
 const https = require('node:https');
 
+const { DURATION_WARN_THRESHOLD_SEC, MAX_SEARCH_RESULTS, REQUEST_TIMEOUT_MS } = require('../config');
+const { HTTPS_URL } = require('../models/patterns');
 const { writeFile } = require('./fsHelper');
 const { log } = require('./logger');
 const { estimateMatch } = require('./matchHelper');
-const { DEFAULT_FETCH_TIMEOUT_MS } = require('./networkHelper');
-const { HTTPS_URL } = require('./patterns');
-
-/** Candidates further than this are marked `[!]` and listed after the others. */
-const DURATION_WARN_THRESHOLD_SEC = 2.5;
-/** The user is asked about a video further than this from the selected entry. */
-const DURATION_ASK_THRESHOLD_SEC = 1;
-/** Maximum candidates returned by a text search and displayed to the user. */
-const SEARCH_LIMIT = 25;
 
 /**
  * Format milliseconds as `m:ss`, or `?:??` when unknown.
@@ -95,7 +88,7 @@ const rankByDuration = (results, referenceDurationMs, referenceLabel, { referenc
       const textStep = ({ match }) => Math.round((match.textScore ?? 0) * 10);
       return Number(a.match.clearlyWrong) - Number(b.match.clearlyWrong) || a.bucket - b.bucket || tieBreak(a.result, b.result) || textStep(b) - textStep(a) || a.originalIndex - b.originalIndex;
     })
-    .slice(0, SEARCH_LIMIT);
+    .slice(0, MAX_SEARCH_RESULTS);
 
 /**
  * Fetch binary buffer over HTTPS, resolving relative redirects and falling back to IPv4
@@ -107,7 +100,7 @@ const rankByDuration = (results, referenceDurationMs, referenceLabel, { referenc
 const fetchBufferHttps = (targetUrl, redirectsRemaining = 3) => {
   const requestWithFamily = (family) =>
     new Promise((resolve, reject) => {
-      const req = https.get(targetUrl, { ...(family ? { family } : {}), timeout: DEFAULT_FETCH_TIMEOUT_MS }, (res) => {
+      const req = https.get(targetUrl, { ...(family ? { family } : {}), timeout: REQUEST_TIMEOUT_MS }, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirectsRemaining > 0) {
           res.resume();
           const nextUrl = new URL(res.headers.location, targetUrl).toString();
@@ -124,7 +117,7 @@ const fetchBufferHttps = (targetUrl, redirectsRemaining = 3) => {
         res.on('end', () => resolve(Buffer.concat(chunks)));
       });
       req.on('timeout', () => {
-        req.destroy(new Error(`Cover image request timed out after ${DEFAULT_FETCH_TIMEOUT_MS}ms`));
+        req.destroy(new Error(`Cover image request timed out after ${REQUEST_TIMEOUT_MS}ms`));
       });
       req.on('error', reject);
     });
@@ -150,7 +143,7 @@ const downloadCoverFromUrl = async (coverFile, coverUrl) => {
 
   let buffer;
   try {
-    const response = await fetch(coverUrl, { signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS) });
+    const response = await fetch(coverUrl, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
     if (!response.ok) {
       throw new Error(`Failed to download cover image (${response.status} ${response.statusText})`);
     }
@@ -169,8 +162,6 @@ const downloadCoverFromUrl = async (coverFile, coverUrl) => {
 };
 
 module.exports = {
-  DURATION_ASK_THRESHOLD_SEC,
-  SEARCH_LIMIT,
   downloadCoverFromUrl,
   getDurationDelta,
   msToReadableString,

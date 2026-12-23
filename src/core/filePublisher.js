@@ -1,8 +1,9 @@
 const { mkdir } = require('node:fs/promises');
 const path = require('node:path');
 
-const { COMPACT_BITRATE_BPS, chooseAudioStrategy, convertM4aFile, detectAacEncoder, probeMediaFile, validateMediaFile, validateProducedAudio, writeTagsToAudioFile } = require('../helpers/ffmpegHelper');
-const { COMPACT_DIR, RAW_DIR, publishUniqueFiles } = require('../helpers/fsHelper');
+const { COMPACT_BITRATE_BPS, COMPACT_SUBDIR, RAW_SUBDIR } = require('../config');
+const { chooseAudioStrategy, convertM4aFile, detectAacEncoder, probeMediaFile, validateMediaFile, validateProducedAudio, writeTagsToAudioFile } = require('../helpers/ffmpegHelper');
+const { publishUniqueFiles } = require('../helpers/fsHelper');
 const { buildOutputStem, toFfmpegMetadata } = require('./metadataMerge');
 
 /**
@@ -41,8 +42,8 @@ const produceAndPublishAudioOutputs = async ({ workDir, outputDir, subfolder, st
   const detectEncoderFn = deps.detectAacEncoder || detectAacEncoder;
   const probeFn = deps.probeMediaFile || probeMediaFile;
 
-  const rawDir = path.join(outputDir, RAW_DIR, subfolder);
-  const compactDir = path.join(outputDir, COMPACT_DIR, subfolder);
+  const rawDir = path.join(outputDir, RAW_SUBDIR, subfolder);
+  const compactDir = path.join(outputDir, COMPACT_SUBDIR, subfolder);
   const errors = [];
   const warnings = [];
   /** @type {AudioReport | null} */

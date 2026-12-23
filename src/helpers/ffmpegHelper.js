@@ -1,11 +1,7 @@
+const { COMPACT_BITRATE_BPS, COMPACT_BITRATE_WARN_MAX_BPS, COMPACT_BITRATE_WARN_MIN_BPS, ENCODED_DURATION_TOLERANCE_SEC } = require('../config');
+const { LIBFDK_AAC_ENCODER } = require('../models/patterns');
 const { execCommand } = require('./processHelper');
 const { createProgressBar } = require('./progressHelper');
-const { LIBFDK_AAC_ENCODER } = require('./patterns');
-
-const COMPACT_BITRATE_BPS = 320_000;
-const COMPACT_BITRATE_WARN_MIN = 240_000;
-const COMPACT_BITRATE_WARN_MAX = 400_000;
-const DURATION_TOLERANCE_SEC = 0.1;
 
 let cachedAacEncoderPromise = null;
 
@@ -243,7 +239,7 @@ const convertM4aFile = async ({ input, output, audioArgs, showProgress = false, 
  * @returns {Promise<{ valid: boolean, error: string | null, probe: MediaProbeResult, warnings: string[] }>}
  */
 const validateProducedAudio = async (filePath, options) => {
-  const { expectedCodec, sourceDurationSec = null, checkBitrate320k = false, durationToleranceSec = DURATION_TOLERANCE_SEC } = options;
+  const { expectedCodec, sourceDurationSec = null, checkBitrate320k = false, durationToleranceSec = ENCODED_DURATION_TOLERANCE_SEC } = options;
   const probe = await probeMediaFile(filePath);
   const warnings = [];
 
@@ -270,7 +266,7 @@ const validateProducedAudio = async (filePath, options) => {
 
   if (checkBitrate320k) {
     const bitrate = probe.audioStream.bit_rate ?? probe.formatBitrate;
-    if (Number.isFinite(bitrate) && (bitrate < COMPACT_BITRATE_WARN_MIN || bitrate > COMPACT_BITRATE_WARN_MAX)) {
+    if (Number.isFinite(bitrate) && (bitrate < COMPACT_BITRATE_WARN_MIN_BPS || bitrate > COMPACT_BITRATE_WARN_MAX_BPS)) {
       warnings.push(`Compact AAC bitrate (${Math.round(bitrate / 1000)} kbps) differs from target ${COMPACT_BITRATE_BPS / 1000} kbps.`);
     }
   }
@@ -313,7 +309,6 @@ const writeTagsToAudioFile = async (inputAudioFile, coverFile, metadata, outputA
 };
 
 module.exports = {
-  COMPACT_BITRATE_BPS,
   NoAudioStreamError,
   buildM4aArgs,
   buildMetadataArgs,

@@ -1,12 +1,13 @@
+const { CACHE_ROOT_DIR, REASON_ALREADY_EXPORTED } = require('./config');
 const { HELP_TEXT, resolveCliRequest } = require('./cli/args');
 const { readInputFile } = require('./cli/inputFile');
 const { createCliPromptAdapter } = require('./cli/prompts');
-const { ALREADY_EXPORTED, runFileBatch } = require('./core/batch/fileBatch');
+const { runFileBatch } = require('./core/batch/fileBatch');
 const { runPipeline } = require('./core/pipeline');
-const { defaultCacheRoot, removeStaleWorkspaces } = require('./helpers/fsHelper');
+const { removeStaleWorkspaces } = require('./helpers/fsHelper');
 const { formatMatchScore } = require('./helpers/matchHelper');
 const { msToReadableString, secToReadableString } = require('./helpers/mediaHelper');
-const { WARN_PREFIX } = require('./helpers/patterns');
+const { WARN_PREFIX } = require('./models/patterns');
 
 /**
  * Print a structured summary separating succeeded, partial, skipped, and failed tracks,
@@ -36,7 +37,7 @@ const printBatchReport = (report) => {
   );
 
   for (const track of report.tracks) {
-    if (track.reason === ALREADY_EXPORTED) {
+    if (track.reason === REASON_ALREADY_EXPORTED) {
       continue;
     }
     const label = track.selectedMetadata?.title ? `${track.selectedMetadata.artist || 'Unknown'} - ${track.selectedMetadata.title}` : track.input.trackId || track.input.resourceId || track.input.raw;
@@ -82,7 +83,7 @@ const printFileSummary = ({ fileSummary, summary }) => {
     console.log(`  Already exported by an earlier run: ${alreadyExported} track(s) skipped (use --force to export them again)`);
   }
 
-  const toFix = [...summary.failed, ...summary.skipped].filter(({ reason }) => reason !== ALREADY_EXPORTED).sort((a, b) => a.index - b.index);
+  const toFix = [...summary.failed, ...summary.skipped].filter(({ reason }) => reason !== REASON_ALREADY_EXPORTED).sort((a, b) => a.index - b.index);
   if (toFix.length > 0) {
     console.log('  Failed and skipped lines:');
     for (const { status, input, reason } of toFix) {
@@ -105,7 +106,7 @@ const main = async () => {
   const request = resolved.request;
   console.log('Normalized request:', JSON.stringify(request, null, 2));
 
-  await removeStaleWorkspaces(defaultCacheRoot);
+  await removeStaleWorkspaces(CACHE_ROOT_DIR);
 
   const promptAdapter = request.options.auto ? undefined : createCliPromptAdapter();
   const report = request.file ? await runFileBatch({ ...request, ...(await readInputFile(request.file)) }, { promptAdapter }) : await runPipeline(request, { promptAdapter });

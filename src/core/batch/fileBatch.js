@@ -1,7 +1,8 @@
+const { REASON_ALREADY_EXPORTED, REASON_CANCELLED } = require('../../config');
 const { log, warn } = require('../../helpers/logger');
 const { createTrackReport } = require('../../models/trackReport');
 const { openExportHistory } = require('../exportHistory');
-const { CANCELLED_REASON, buildSummary, expandRequest, resolveDeps, runTracks } = require('../pipeline');
+const { buildSummary, expandRequest, resolveDeps, runTracks } = require('../pipeline');
 const { parseInputLines } = require('./inputList');
 
 /**
@@ -9,8 +10,6 @@ const { parseInputLines } = require('./inputList');
  * @typedef {import('../../models/types').BatchReport} BatchReport
  * @typedef {import('../../models/types').ParsedInputLine} ParsedInputLine
  */
-
-const ALREADY_EXPORTED = 'already_exported';
 
 const isSingle = ({ resourceType }) => resourceType === 'track' || resourceType === 'video';
 
@@ -112,12 +111,12 @@ const runFileBatch = async ({ file, lines, totalLines, options }, deps = {}) => 
 
     const exported = exportedByLine.get(entry.line);
     if (exported) {
-      add({ ...lineReport(file, entry, 'skipped', ALREADY_EXPORTED), selectedMetadata: { artist: exported.artist, title: exported.title } });
+      add({ ...lineReport(file, entry, 'skipped', REASON_ALREADY_EXPORTED), selectedMetadata: { artist: exported.artist, title: exported.title } });
       continue;
     }
 
     if (session.cancelled) {
-      add(lineReport(file, entry, 'skipped', CANCELLED_REASON));
+      add(lineReport(file, entry, 'skipped', REASON_CANCELLED));
       continue;
     }
 
@@ -148,7 +147,7 @@ const runFileBatch = async ({ file, lines, totalLines, options }, deps = {}) => 
           for (const id of ids) {
             lineByTrack.set(id, entry.line);
           }
-          return (await findExported(ids)) ? ALREADY_EXPORTED : null;
+          return (await findExported(ids)) ? REASON_ALREADY_EXPORTED : null;
         },
       });
 
@@ -190,11 +189,11 @@ const runFileBatch = async ({ file, lines, totalLines, options }, deps = {}) => 
       ignored: totalLines - lines.length,
       invalid: invalidLines.length,
       duplicate: entries.filter((entry) => entry.status === 'duplicate').length,
-      alreadyExported: reports.filter((report) => report.reason === ALREADY_EXPORTED).length,
+      alreadyExported: reports.filter((report) => report.reason === REASON_ALREADY_EXPORTED).length,
       breakdown,
       tracksPerLine,
     },
   };
 };
 
-module.exports = { ALREADY_EXPORTED, runFileBatch };
+module.exports = { runFileBatch };

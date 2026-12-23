@@ -1,11 +1,10 @@
-const DEFAULT_JOBS = 3;
-const MAX_JOBS = 8;
+const { DEFAULT_CONCURRENT_JOBS } = require('../config');
 
 /**
  * Run async jobs with a limited concurrency, in the order they were added.
  * @param {number} [concurrency]
  */
-const createJobQueue = (concurrency = DEFAULT_JOBS) => {
+const createJobQueue = (concurrency = DEFAULT_CONCURRENT_JOBS) => {
   const pending = [];
   let freeWaiters = [];
   let running = 0;
@@ -49,4 +48,4 @@ const createJobQueue = (concurrency = DEFAULT_JOBS) => {
   };
 };
 
-module.exports = { DEFAULT_JOBS, MAX_JOBS, createJobQueue };
+module.exports = { createJobQueue };

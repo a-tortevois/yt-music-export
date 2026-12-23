@@ -1,11 +1,10 @@
 const { mkdir, readFile, rename, writeFile } = require('node:fs/promises');
 const path = require('node:path');
 
-const { COMPACT_DIR, RAW_DIR, isFileExists } = require('../helpers/fsHelper');
+const { COMPACT_SUBDIR, EXPORT_HISTORY_FILENAME, RAW_SUBDIR } = require('../config');
+const { isFileExists } = require('../helpers/fsHelper');
 const { createLock } = require('../helpers/lockHelper');
 const { warn } = require('../helpers/logger');
-
-const HISTORY_FILE = '.yt-music-export.json';
 
 /**
  * @typedef {object} HistoryEntry
@@ -46,7 +45,7 @@ const readEntries = async (historyFile) => {
  * @param {{ video: boolean, videoOnly: boolean }} options Each output mode has its own entries
  */
 const openExportHistory = async (outputDir, options) => {
-  const historyFile = path.join(outputDir, HISTORY_FILE);
+  const historyFile = path.join(outputDir, EXPORT_HISTORY_FILENAME);
   /** @type {Record<string, HistoryEntry>} */
   const entries = Object.assign(Object.create(null), await readEntries(historyFile));
   const lock = createLock();
@@ -68,7 +67,7 @@ const openExportHistory = async (outputDir, options) => {
       }
     }
     for (const name of missing) {
-      const places = ['', RAW_DIR, COMPACT_DIR].map((dir) => path.join(outputDir, dir, name));
+      const places = ['', RAW_SUBDIR, COMPACT_SUBDIR].map((dir) => path.join(outputDir, dir, name));
       let place = null;
       for (const candidate of places) {
         // Both versions share one name: a file cannot stand for the two of them.
@@ -122,4 +121,4 @@ const openExportHistory = async (outputDir, options) => {
   };
 };
 
-module.exports = { HISTORY_FILE, openExportHistory };
+module.exports = { openExportHistory };

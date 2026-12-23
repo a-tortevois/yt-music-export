@@ -1,4 +1,4 @@
-const { WHITESPACE_RUN } = require('./patterns');
+const { WHITESPACE_RUN } = require('../models/patterns');
 
 /**
  * Normalize whitespace/casing for conflict detection.

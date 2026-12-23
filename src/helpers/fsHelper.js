@@ -2,16 +2,10 @@ const fs = require('node:fs');
 const { access, copyFile, mkdir, mkdtemp, readdir, rm, stat, writeFile } = require('node:fs/promises');
 const path = require('node:path');
 
+const { WORKSPACE_DIR_PREFIX } = require('../config');
+const { INVALID_FILENAME_CHARS, TRAILING_DOTS_AND_SPACES, WHITESPACE_RUN, WINDOWS_RESERVED_NAMES } = require('../models/patterns');
 const { createLock } = require('./lockHelper');
 const { warn } = require('./logger');
-const { INVALID_FILENAME_CHARS, TRAILING_DOTS_AND_SPACES, WHITESPACE_RUN, WINDOWS_RESERVED_NAMES } = require('./patterns');
-
-/** Default root of the temporary workspaces. */
-const defaultCacheRoot = path.join(__dirname, '../../.cache');
-const WORKSPACE_PREFIX = 'track-';
-/** Output subfolders: best quality, and compact AAC version. */
-const RAW_DIR = 'raw';
-const COMPACT_DIR = '320k';
 
 /**
  * @param {string} targetPath
@@ -79,7 +73,7 @@ const removeStaleWorkspaces = async (baseDir, maxAgeMs = 24 * 60 * 60 * 1000) =>
   const entries = await readdir(baseDir, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
     const target = path.join(baseDir, entry.name);
-    if (entry.isDirectory() && entry.name.startsWith(WORKSPACE_PREFIX)) {
+    if (entry.isDirectory() && entry.name.startsWith(WORKSPACE_DIR_PREFIX)) {
       const stats = await stat(target).catch(() => null);
       if (stats && Date.now() - stats.mtimeMs > maxAgeMs) {
         await removeWorkspace(target);
@@ -96,7 +90,7 @@ const removeStaleWorkspaces = async (baseDir, maxAgeMs = 24 * 60 * 60 * 1000) =>
  */
 const createTempWorkspace = async (baseDir, index) => {
   await mkdir(baseDir, { recursive: true });
-  return mkdtemp(path.join(baseDir, `${WORKSPACE_PREFIX}${index}-`));
+  return mkdtemp(path.join(baseDir, `${WORKSPACE_DIR_PREFIX}${index}-`));
 };
 
 /**
@@ -179,10 +173,7 @@ const publishUniqueFiles = (items, baseName) =>
   });
 
 module.exports = {
-  COMPACT_DIR,
-  RAW_DIR,
   createTempWorkspace,
-  defaultCacheRoot,
   isFileExists,
   publishUniqueFiles,
   removeStaleWorkspaces,

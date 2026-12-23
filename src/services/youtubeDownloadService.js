@@ -1,11 +1,15 @@
 const { mkdir, readFile, readdir } = require('node:fs/promises');
 const path = require('node:path');
 
+const { MAX_SEARCH_RESULTS, MIN_YOUTUBE_TEXT_SCORE, YOUTUBE_BASE_URL, YOUTUBE_DURATION_RANKING_STEP_SEC, YTDLP_JS_RUNTIME_ARGS } = require('../config');
 const { isFileExists, safeRemove } = require('../helpers/fsHelper');
 const { log, warn } = require('../helpers/logger');
 const { estimateVideoMatch } = require('../helpers/matchHelper');
-const { SEARCH_LIMIT, getDurationDelta } = require('../helpers/mediaHelper');
+const { getDurationDelta } = require('../helpers/mediaHelper');
 const { fetchWithTimeout, urlHasHostname } = require('../helpers/networkHelper');
+const { execCommand } = require('../helpers/processHelper');
+const { createProgressBar } = require('../helpers/progressHelper');
+const { normalizeText, toPositiveNumber } = require('../helpers/textHelper');
 const {
   ARTIST_DASH_TITLE,
   BRACKETED_TITLE_NOISE,
@@ -20,25 +24,13 @@ const {
   YOUTUBE_VIDEO_ID,
   YOUTU_BE_HOSTNAME,
   YTDLP_WARNING_LINE,
-} = require('../helpers/patterns');
-const { execCommand } = require('../helpers/processHelper');
-const { createProgressBar } = require('../helpers/progressHelper');
-const { normalizeText, toPositiveNumber } = require('../helpers/textHelper');
-
-const youtubeBaseUrl = 'https://www.youtube.com';
-
-/** Below this share of the wanted title and artist, a video is listed after the others. */
-const MIN_VIDEO_TEXT_SCORE = 0.5;
-/** Durations this close are considered equal: the search relevance decides. */
-const DURATION_STEP_SEC = 0.5;
+} = require('../models/patterns');
 
 /**
  * @param {string} videoId
  * @returns {string}
  */
-const toWatchUrl = (videoId) => `${youtubeBaseUrl}/watch?v=${videoId}`;
-
-const JS_RUNTIME_ARGS = ['--js-runtimes', 'deno', '--js-runtimes', `node:${process.execPath}`];
+const toWatchUrl = (videoId) => `${YOUTUBE_BASE_URL}/watch?v=${videoId}`;
 
 /**
  * @typedef {object} ytMetadata
@@ -78,7 +70,7 @@ class YoutubeDownloadService {
    * @returns {Promise<Array<{ id: string, url: string, title: string, channel: string, durationSec: number | null, isArtTrack: boolean }>>}
    */
   async runYoutubeSearch(searchSpec) {
-    const args = ['--flat-playlist', '--dump-json', '--no-warnings', ...JS_RUNTIME_ARGS, searchSpec];
+    const args = ['--flat-playlist', '--dump-json', '--no-warnings', ...YTDLP_JS_RUNTIME_ARGS, searchSpec];
     const stdout = await execCommand('yt-dlp', args);
     const entries = [];
 
@@ -143,7 +135,7 @@ class YoutubeDownloadService {
     if (textQuery) {
       log(`-- Searching YouTube by metadata (${textQuery})`);
       searchTasks.push(
-        this.runYoutubeSearch(`ytsearch${SEARCH_LIMIT}:${textQuery}`).then(
+        this.runYoutubeSearch(`ytsearch${MAX_SEARCH_RESULTS}:${textQuery}`).then(
           (items) => ({ ok: true, items }),
           (err) => ({ ok: false, err }),
         ),
@@ -194,15 +186,15 @@ class YoutubeDownloadService {
         displayDelta: comparison.displayText,
         referenceLabel,
         matchScore: match.score,
-        isUnrelated: match.textScore !== null && match.textScore < MIN_VIDEO_TEXT_SCORE,
-        durationStep: comparison.deltaSec === null ? Number.MAX_SAFE_INTEGER : Math.round(Math.abs(comparison.deltaSec) / DURATION_STEP_SEC),
+        isUnrelated: match.textScore !== null && match.textScore < MIN_YOUTUBE_TEXT_SCORE,
+        durationStep: comparison.deltaSec === null ? Number.MAX_SAFE_INTEGER : Math.round(Math.abs(comparison.deltaSec) / YOUTUBE_DURATION_RANKING_STEP_SEC),
         bucket,
       };
     });
 
     candidates.sort((a, b) => Number(a.isUnrelated) - Number(b.isUnrelated) || a.bucket - b.bucket || a.durationStep - b.durationStep || a.originalIndex - b.originalIndex);
 
-    return candidates.slice(0, SEARCH_LIMIT);
+    return candidates.slice(0, MAX_SEARCH_RESULTS);
   }
 
   /**
@@ -331,7 +323,7 @@ class YoutubeDownloadService {
    */
   async getOembedMetadata(videoIdOrUrl) {
     const videoUrl = this.parseYoutubeVideoUrl(videoIdOrUrl).canonicalUrl;
-    const oembedUrl = `${youtubeBaseUrl}/oembed?url=${encodeURIComponent(videoUrl)}&format=json`;
+    const oembedUrl = `${YOUTUBE_BASE_URL}/oembed?url=${encodeURIComponent(videoUrl)}&format=json`;
 
     const emptyMetadata = { rawTitle: '', authorName: '', artist: '', title: '', album: '' };
     let response;
@@ -444,7 +436,7 @@ class YoutubeDownloadService {
    */
   async runYtDlp(args) {
     const progressPrefix = '__YTDLP_PROGRESS__:';
-    const ytDlpArgs = ['--newline', '--progress', '--progress-template', `download:${progressPrefix}%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.ext)s`, ...JS_RUNTIME_ARGS, ...args];
+    const ytDlpArgs = ['--newline', '--progress', '--progress-template', `download:${progressPrefix}%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.ext)s`, ...YTDLP_JS_RUNTIME_ARGS, ...args];
 
     let progressBar = createProgressBar('Downloading');
     let lastExt = '';
@@ -516,7 +508,7 @@ class YoutubeDownloadService {
 
     let ytInfo = null;
     try {
-      const args = ['--no-playlist', '--dump-single-json', '--skip-download', '--no-warnings', ...JS_RUNTIME_ARGS, canonicalUrl];
+      const args = ['--no-playlist', '--dump-single-json', '--skip-download', '--no-warnings', ...YTDLP_JS_RUNTIME_ARGS, canonicalUrl];
       const stdout = await execCommand('yt-dlp', args);
       ytInfo = JSON.parse(stdout);
     } catch (err) {

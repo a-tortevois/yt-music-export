@@ -4,7 +4,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { describe, it } = require('node:test');
 
-const { HISTORY_FILE, openExportHistory } = require('../src/core/exportHistory');
+const { EXPORT_HISTORY_FILENAME } = require('../src/config');
+const { openExportHistory } = require('../src/core/exportHistory');
 const { resolveTrackEnrichment } = require('../src/core/pipeline');
 const { itunesService } = require('../src/services/itunesService');
 const { spotifyService } = require('../src/services/spotifyService');
@@ -52,10 +53,10 @@ describe('export history', () => {
     const { dir, at } = await setup(t);
     t.mock.method(console, 'warn', () => {});
     for (const content of ['{ broken', '[]', '{"tracks":[]}']) {
-      await writeFile(at(HISTORY_FILE), content);
+      await writeFile(at(EXPORT_HISTORY_FILENAME), content);
       assert.equal(await (await openExportHistory(dir, audio)).find(['apple:1']), null);
     }
-    assert.ok((await readdir(dir)).includes(`${HISTORY_FILE}.bak`));
+    assert.ok((await readdir(dir)).includes(`${EXPORT_HISTORY_FILENAME}.bak`));
   });
 });
 

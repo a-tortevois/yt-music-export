@@ -1,12 +1,7 @@
+const { PREFETCH_TRACK_COUNT } = require('../config');
 const { replay, runInBackground } = require('../helpers/logger');
 const { mergeTrackMetadata } = require('./metadataMerge');
 const { toAppleLookup, toEnrichmentQuery, toItunesSearch, toYoutubeQuery, toYoutubeSourceMeta } = require('./trackQueries');
-
-/**
- * Number of upcoming tracks prepared while the user answers a menu. Independent of `--jobs`, which limits
- * downloads and encodings: these are light searches, paced by the answers and by the iTunes rate limit.
- */
-const LOOKAHEAD = 3;
 
 const CACHED_METHODS = {
   itunesSvc: new Set(['lookupResource', 'searchForItem']),
@@ -117,7 +112,7 @@ const createPrefetcher = (services) => {
      * @param {UpcomingTrack[]} upcoming In processing order
      */
     prepare(upcoming) {
-      for (const item of upcoming.slice(0, LOOKAHEAD)) {
+      for (const item of upcoming.slice(0, PREFETCH_TRACK_COUNT)) {
         const id = item.sourceTrack || `${item.request.provider}:${item.request.resourceId}`;
         if (!seen.has(id)) {
           seen.add(id);
@@ -129,4 +124,4 @@ const createPrefetcher = (services) => {
   };
 };
 
-module.exports = { LOOKAHEAD, createPrefetcher };
+module.exports = { createPrefetcher };

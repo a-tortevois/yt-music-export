@@ -1,19 +1,16 @@
+const { DEFAULT_COUNTRY_CODE, ITUNES_API_BASE_URL, ITUNES_RATE_LIMIT_STATUSES, MAX_SEARCH_RESULTS } = require('../config');
 const { log } = require('../helpers/logger');
-const { SEARCH_LIMIT, rankByDuration } = require('../helpers/mediaHelper');
+const { rankByDuration } = require('../helpers/mediaHelper');
 const { createNetworkError, fetchWithRetry, urlHasHostname } = require('../helpers/networkHelper');
-const { APPLE_HOSTNAME, APPLE_ID, ARTWORK_SIZE_SUFFIX, NUMERIC_ID, RELEASE_TYPE_SUFFIX, SLUG_SEPARATOR, STOREFRONT_CODE } = require('../helpers/patterns');
 const { toPositiveNumber } = require('../helpers/textHelper');
-
-const itunesApiBaseUrl = 'https://itunes.apple.com';
-/** iTunes answers 403 as well as 429 when it is called too often. */
-const RATE_LIMIT_STATUSES = [403, 429];
+const { APPLE_HOSTNAME, APPLE_ID, ARTWORK_SIZE_SUFFIX, NUMERIC_ID, RELEASE_TYPE_SUFFIX, SLUG_SEPARATOR, STOREFRONT_CODE } = require('../models/patterns');
 
 /**
  * Resolve a storefront code: explicit value, else `ITUNES_COUNTRY`, else FR.
  * @param {string} [country]
  * @returns {string}
  */
-const getStorefront = (country) => (country || process.env.ITUNES_COUNTRY || 'FR').trim().toUpperCase();
+const getStorefront = (country) => (country || process.env.ITUNES_COUNTRY || DEFAULT_COUNTRY_CODE).trim().toUpperCase();
 
 /**
  * @typedef {import('../models/types').TrackMetadata} TrackMetadata
@@ -104,9 +101,9 @@ class ItunesService {
    * @returns {Promise<*>}
    */
   async fetchItunesJson(url, contextLabel) {
-    const response = await fetchWithRetry(url, { method: 'GET', headers: { Accept: 'application/json' } }, `Network error while contacting iTunes (${contextLabel})`, RATE_LIMIT_STATUSES);
+    const response = await fetchWithRetry(url, { method: 'GET', headers: { Accept: 'application/json' } }, `Network error while contacting iTunes (${contextLabel})`, ITUNES_RATE_LIMIT_STATUSES);
 
-    if (RATE_LIMIT_STATUSES.includes(response.status)) {
+    if (ITUNES_RATE_LIMIT_STATUSES.includes(response.status)) {
       throw createNetworkError(`iTunes API rate limit reached (${response.status} ${response.statusText}). Please wait a moment and retry.`, {
         status: response.status,
       });
@@ -134,11 +131,11 @@ class ItunesService {
       media: 'music',
       entity: 'song',
       country,
-      limit: String(SEARCH_LIMIT),
+      limit: String(MAX_SEARCH_RESULTS),
     });
 
     log('ItunesService:searchForItem:', { query: term, country });
-    return this.fetchItunesJson(`${itunesApiBaseUrl}/search?${searchParams.toString()}`, 'search');
+    return this.fetchItunesJson(`${ITUNES_API_BASE_URL}/search?${searchParams.toString()}`, 'search');
   }
 
   /**
@@ -168,7 +165,7 @@ class ItunesService {
       rawResults = Array.isArray(data.results) ? data.results.filter((item) => item.wrapperType === 'track' && item.kind === 'song') : [];
     }
 
-    return rawResults.slice(0, SEARCH_LIMIT).map((rawItem) => this.cleanItunesItem(rawItem, country));
+    return rawResults.slice(0, MAX_SEARCH_RESULTS).map((rawItem) => this.cleanItunesItem(rawItem, country));
   }
 
   /**
@@ -279,7 +276,7 @@ class ItunesService {
     });
 
     log('ItunesService:lookupResource:', { id: parsed.id, country, resourceType: effectiveType });
-    const data = await this.fetchItunesJson(`${itunesApiBaseUrl}/lookup?${searchParams.toString()}`, 'lookup');
+    const data = await this.fetchItunesJson(`${ITUNES_API_BASE_URL}/lookup?${searchParams.toString()}`, 'lookup');
 
     const allResults = Array.isArray(data.results) ? data.results : [];
     const collectionEntry = allResults.find((item) => item.wrapperType === 'collection');

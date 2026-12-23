@@ -1,13 +1,11 @@
 const { readFile } = require('node:fs/promises');
 const path = require('node:path');
 
+const { DEFAULT_CONCURRENT_JOBS, DEFAULT_OUTPUT_DIR, MAX_CONCURRENT_JOBS } = require('../config');
 const { parseUrlInput } = require('../core/urlInput');
-const { DEFAULT_JOBS, MAX_JOBS } = require('../core/jobQueue');
 const { itunesService } = require('../services/itunesService');
 const { spotifyService } = require('../services/spotifyService');
 const { ytdlService } = require('../services/youtubeDownloadService');
-
-const defaultOutputFolder = process.env.OUTPUT_DIR || 'D:\\Downloads';
 
 const HELP_TEXT = `Usage: node ./src/index.js [options]
 
@@ -29,7 +27,7 @@ Output & Metadata Modifiers:
   --videoOnly                Download & keep only .mp4 video (skip .m4a conversion)
   --output <dir>             Output folder (default: OUTPUT_DIR env or D:\\Downloads)
   --auto                     Auto-select top-ranked candidates without interactive prompts
-  --jobs <n>                 Tracks downloaded and encoded at the same time, 1 to ${MAX_JOBS} (default: ${DEFAULT_JOBS})
+  --jobs <n>                 Tracks downloaded and encoded at the same time, 1 to ${MAX_CONCURRENT_JOBS} (default: ${DEFAULT_CONCURRENT_JOBS})
   --force                    With --file: export again the tracks already exported to the output folder
   --artist <name>            Override artist name
   --title <name>             Override track title
@@ -175,13 +173,13 @@ const normalizeRequest = (input) => {
     input.videoId ? { key: 'videoId', resourceType: 'video', value: String(input.videoId).trim() } : null,
   ].filter(Boolean);
 
-  const jobs = Number(input.jobs || DEFAULT_JOBS);
-  if (!Number.isInteger(jobs) || jobs < 1 || jobs > MAX_JOBS) {
-    throw new Error(`--jobs must be a whole number from 1 to ${MAX_JOBS} (got "${input.jobs}").`);
+  const jobs = Number(input.jobs || DEFAULT_CONCURRENT_JOBS);
+  if (!Number.isInteger(jobs) || jobs < 1 || jobs > MAX_CONCURRENT_JOBS) {
+    throw new Error(`--jobs must be a whole number from 1 to ${MAX_CONCURRENT_JOBS} (got "${input.jobs}").`);
   }
 
   const options = {
-    outputDir: String(input.output || defaultOutputFolder).trim(),
+    outputDir: String(input.output || DEFAULT_OUTPUT_DIR).trim(),
     video,
     videoOnly,
     auto: Boolean(input.auto),

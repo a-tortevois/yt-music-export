@@ -1,6 +1,6 @@
 const { spawn } = require('node:child_process');
 
-const { ANY_LINE_BREAK } = require('./patterns');
+const { ANY_LINE_BREAK } = require('../models/patterns');
 
 /**
  * @typedef {object} ExecCommandOptions

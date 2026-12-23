@@ -1,12 +1,9 @@
 const prompts = require('prompts');
 
+const { PROMPT_CHOICE_INDENT_COLUMNS, PROMPT_CHOICE_MIN_TEXT_COLUMNS } = require('../config');
 const { formatMatchScore } = require('../helpers/matchHelper');
 const { msToReadableString, secToReadableString } = require('../helpers/mediaHelper');
 const { PromptCancelledError } = require('../models/errors');
-
-/** Columns used by the `prompts` cursor before each choice. */
-const CHOICE_INDENT = 5;
-const MIN_CHOICE_TEXT = 10;
 
 /**
  * Ask a single prompts question and throw a clean cancellation error on Ctrl+C/Esc.
@@ -39,7 +36,7 @@ const askOne = async (question, cancelMessage) => {
  */
 const formatChoiceLine = (text, duration, deltaText, matchScore) => {
   const ending = ` - ${duration}${deltaText ? ` (${deltaText})` : ''} - ${formatMatchScore(matchScore)}`;
-  const available = Math.max(MIN_CHOICE_TEXT, (process.stdout.columns || Number.POSITIVE_INFINITY) - CHOICE_INDENT - ending.length);
+  const available = Math.max(PROMPT_CHOICE_MIN_TEXT_COLUMNS, (process.stdout.columns || Number.POSITIVE_INFINITY) - PROMPT_CHOICE_INDENT_COLUMNS - ending.length);
   return `${text.length > available ? `${text.slice(0, available - 1)}…` : text}${ending}`;
 };
 

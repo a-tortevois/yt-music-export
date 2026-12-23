@@ -1,4 +1,4 @@
-const { APPLE_ID, APPLE_PREFIX, BYTE_ORDER_MARK, HTTP_PROTOCOL, LINE_BREAK, SPOTIFY_BARE_ID, SPOTIFY_URI_SCHEME, YOUTUBE_PREFIX, YOUTUBE_VIDEO_ID } = require('../../helpers/patterns');
+const { APPLE_ID, APPLE_PREFIX, BYTE_ORDER_MARK, HTTP_PROTOCOL, LINE_BREAK, SPOTIFY_BARE_ID, SPOTIFY_URI_SCHEME, YOUTUBE_PREFIX, YOUTUBE_VIDEO_ID } = require('../../models/patterns');
 const { itunesService } = require('../../services/itunesService');
 const { spotifyService } = require('../../services/spotifyService');
 const { ytdlService } = require('../../services/youtubeDownloadService');

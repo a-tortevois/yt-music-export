@@ -1,12 +1,13 @@
 const path = require('node:path');
 
+const { CACHE_ROOT_DIR, DURATION_ASK_THRESHOLD_SEC, REASON_CANCELLED } = require('../config');
 const { validateMediaFile } = require('../helpers/ffmpegHelper');
-const { createTempWorkspace, defaultCacheRoot, removeWorkspace, safeRemove, sanitizeFileName } = require('../helpers/fsHelper');
+const { createTempWorkspace, removeWorkspace, safeRemove, sanitizeFileName } = require('../helpers/fsHelper');
 const { log, warn } = require('../helpers/logger');
 const { estimateMatch, estimateVideoMatch, formatMatchScore } = require('../helpers/matchHelper');
-const { DURATION_ASK_THRESHOLD_SEC, downloadCoverFromUrl, getDurationDelta } = require('../helpers/mediaHelper');
-const { APPLE_ID } = require('../helpers/patterns');
+const { downloadCoverFromUrl, getDurationDelta } = require('../helpers/mediaHelper');
 const { PromptCancelledError } = require('../models/errors');
+const { APPLE_ID } = require('../models/patterns');
 const { createTrackReport } = require('../models/trackReport');
 const { itunesService } = require('../services/itunesService');
 const { spotifyService } = require('../services/spotifyService');
@@ -16,8 +17,6 @@ const { mergeTrackMetadata } = require('./metadataMerge');
 const { createPrefetcher } = require('./prefetch');
 const { createSession } = require('./session');
 const { toAppleLookup, toEnrichmentQuery, toItunesSearch, toYoutubeQuery, toYoutubeSourceMeta } = require('./trackQueries');
-
-const CANCELLED_REASON = 'Cancelled by user';
 
 /**
  * @typedef {import('../models/types').NormalizedRequest} NormalizedRequest
@@ -643,7 +642,7 @@ const checkDownloadedDuration = async (job, actualDurationSec) => {
   });
   if (action === 'continue' && job.needsDownload) {
     // The run was cancelled while choosing another video: the downloaded one was refused.
-    skip(job.report, CANCELLED_REASON);
+    skip(job.report, REASON_CANCELLED);
     return 'skip_track';
   }
   return action;
@@ -1036,7 +1035,7 @@ const runTracks = async ({ request, expansion, promptAdapter, cacheRoot, session
       }
       warn(`\n[WARN] ${err.message} Stopping.`);
     }
-    return { report: Promise.resolve(skippedReport(index, sourceTrack, CANCELLED_REASON)) };
+    return { report: Promise.resolve(skippedReport(index, sourceTrack, REASON_CANCELLED)) };
   };
 
   let trackIndex = 0;
@@ -1045,7 +1044,7 @@ const runTracks = async ({ request, expansion, promptAdapter, cacheRoot, session
       trackIndex += 1;
     } while (takenPositions.has(trackIndex));
 
-    const skipReason = session.cancelled ? CANCELLED_REASON : await getSkipReason?.(sourceTrack);
+    const skipReason = session.cancelled ? REASON_CANCELLED : await getSkipReason?.(sourceTrack);
     if (skipReason) {
       entries.push({ index: trackIndex, report: Promise.resolve(skippedReport(trackIndex, sourceTrack, skipReason)) });
       continue;
@@ -1090,7 +1089,7 @@ const resolveDeps = (options, deps) => {
     prefetcher,
     session: createSession(options),
     promptAdapter: deps.promptAdapter,
-    cacheRoot: deps.cacheRoot || defaultCacheRoot,
+    cacheRoot: deps.cacheRoot || CACHE_ROOT_DIR,
   };
 };
 
@@ -1121,7 +1120,6 @@ const runPipeline = async (request, deps = {}) => {
 };
 
 module.exports = {
-  CANCELLED_REASON,
   buildSummary,
   expandRequest,
   resolveDeps,
