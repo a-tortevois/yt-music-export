@@ -38,6 +38,34 @@ const getMediaDuration = async (inputFile) => {
 };
 
 /**
+ * Validate a downloaded/converted media file using ffprobe before publishing.
+ * Ensures at least one stream (audio and optionally video) exists and duration is readable.
+ * @param {string} inputFile
+ * @param {{ requireAudio?: boolean, requireVideo?: boolean }} [options]
+ * @returns {Promise<{ valid: boolean, durationSec: number | null, audioCodec: string | null, videoCodec: string | null }>}
+ */
+const validateMediaFile = async (inputFile, options = {}) => {
+  const { requireAudio = true, requireVideo = false } = options;
+  const stdout = await execCommand('ffprobe', ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type,codec_name', '-of', 'json', inputFile]);
+  const parsed = JSON.parse(stdout || '{}');
+  const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+  const audioStream = streams.find((s) => s?.codec_type === 'audio');
+  const videoStream = streams.find((s) => s?.codec_type === 'video' && s?.disposition?.attached_pic !== 1);
+  const rawDuration = Number.parseFloat(String(parsed.format?.duration ?? ''));
+  const durationSec = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : null;
+
+  const hasRequiredAudio = !requireAudio || Boolean(audioStream);
+  const hasRequiredVideo = !requireVideo || Boolean(videoStream);
+
+  return {
+    valid: hasRequiredAudio && hasRequiredVideo && durationSec !== null,
+    durationSec,
+    audioCodec: audioStream?.codec_name ? String(audioStream.codec_name).toLowerCase() : null,
+    videoCodec: videoStream?.codec_name ? String(videoStream.codec_name).toLowerCase() : null,
+  };
+};
+
+/**
  * @param {ffmpegMetadata} metadata
  * @returns {string[]}
  */
@@ -154,6 +182,7 @@ module.exports = {
   extractAudioFromVideo,
   getAudioCodec,
   getMediaDuration,
+  validateMediaFile,
   writeTagsToAudioFile,
   writeTagsToVideoFile,
 };

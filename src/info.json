@@ -1,15 +1,18 @@
 {
-  "youtubeVideoId": "",
-  "spotifyTrackId": "",
-  "spotifyPlaylistId": "",
-  "artist": "",
-  "title": "",
-  "album": "",
-  "output": "",
-  "provider": "itunes",
-  "spotifyFallback": false,
-  "itunesUrl": "",
+  "url": "",
+  "spotify": false,
+  "youtube": false,
+  "apple": false,
+  "trackId": "",
+  "albumId": "",
+  "playlistId": "",
+  "videoId": "",
   "video": false,
   "videoOnly": false,
-  "auto": false
+  "output": "",
+  "auto": false,
+  "artist": "",
+  "title": "",
+  "album": ""
 }
+

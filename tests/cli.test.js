@@ -1,82 +1,108 @@
 const assert = require('node:assert/strict');
+const { mkdtemp, rm, writeFile } = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
 const { describe, it } = require('node:test');
 
-const { buildLocalFallbackTags, formatSpotifyPlaylistDetails, parseCliArgs } = require('../src/index');
+const { normalizeInfoJson, normalizeRequest, parseCliArgs, parseUrlInput, resolveCliRequest } = require('../src/cli/args');
+const { formatMetadataCandidateTitle, formatYoutubeCandidateTitle } = require('../src/cli/prompts');
 
-describe('parseCliArgs', () => {
-  it('preserves "=" inside inline flag values such as YouTube and Apple Music URLs', () => {
-    const parsed = parseCliArgs(['--url=https://www.youtube.com/watch?v=F_PdrnSzM5U', '--itunes-url=https://music.apple.com/fr/album/get-lucky/617154241?i=617154366', '--auto']);
-    assert.equal(parsed.youtubeVideoId, 'https://www.youtube.com/watch?v=F_PdrnSzM5U');
-    assert.equal(parsed.itunesUrl, 'https://music.apple.com/fr/album/get-lucky/617154241?i=617154366');
-    assert.equal(parsed.auto, true);
+describe('cli/args parseCliArgs & validation matrix', () => {
+  it('parses --url with inline "=" and optional modifiers', () => {
+    const parsed = parseCliArgs(['--url=https://www.youtube.com/watch?v=iGd8YFtWvEE', '--video', '--output=D:\\Music', '--auto']);
+    const req = normalizeRequest(parsed);
+    assert.equal(req.provider, 'youtube');
+    assert.equal(req.resourceType, 'video');
+    assert.equal(req.resourceId, 'iGd8YFtWvEE');
+    assert.equal(req.options.video, true);
+    assert.equal(req.options.videoOnly, false);
+    assert.equal(req.options.outputDir, 'D:\\Music');
+    assert.equal(req.options.auto, true);
   });
 
-  it('classifies positional YouTube, Spotify track, and Spotify playlist inputs', () => {
-    assert.equal(parseCliArgs(['F_PdrnSzM5U']).youtubeVideoId, 'F_PdrnSzM5U');
-    assert.equal(parseCliArgs(['https://open.spotify.com/track/2FO5Lkf564sF2vUzUqgmnU']).spotifyTrackId, 'https://open.spotify.com/track/2FO5Lkf564sF2vUzUqgmnU');
-    assert.equal(parseCliArgs(['https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M']).spotifyPlaylistId, 'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M');
-    assert.equal(parseCliArgs(['spotify:playlist:37i9dQZF1DXcBWIGoYBM5M']).spotifyPlaylistId, 'spotify:playlist:37i9dQZF1DXcBWIGoYBM5M');
+  it('auto-detects Spotify track, album, playlist, Apple Music track/album, and YouTube URLs via --url', () => {
+    assert.deepEqual(parseUrlInput('https://open.spotify.com/track/2WdHjnrOlz8abkjlSEjMgC'), {
+      provider: 'spotify',
+      resourceType: 'track',
+      resourceId: '2WdHjnrOlz8abkjlSEjMgC',
+    });
+    assert.deepEqual(parseUrlInput('https://open.spotify.com/album/1twfdonAF1DI9JgJNBzkQH'), {
+      provider: 'spotify',
+      resourceType: 'album',
+      resourceId: '1twfdonAF1DI9JgJNBzkQH',
+    });
+    assert.deepEqual(parseUrlInput('https://open.spotify.com/playlist/3oFFKzH5Ce19VzgU3SlEQW'), {
+      provider: 'spotify',
+      resourceType: 'playlist',
+      resourceId: '3oFFKzH5Ce19VzgU3SlEQW',
+    });
+    assert.deepEqual(parseUrlInput('https://music.apple.com/fr/song/set-me-free-hangin-on/6833042676'), {
+      provider: 'apple',
+      resourceType: 'track',
+      resourceId: '6833042676',
+      storefront: 'FR',
+    });
+    assert.deepEqual(parseUrlInput('https://music.apple.com/fr/album/set-me-free-hangin-on-single/6833042675'), {
+      provider: 'apple',
+      resourceType: 'album',
+      resourceId: '6833042675',
+      storefront: 'FR',
+    });
+    assert.deepEqual(parseUrlInput('https://www.youtube.com/watch?v=iGd8YFtWvEE'), {
+      provider: 'youtube',
+      resourceType: 'video',
+      resourceId: 'iGd8YFtWvEE',
+    });
   });
 
-  it('supports boolean overrides including --no-video, --no-video-only, --no-auto, and --help', () => {
-    const parsed = parseCliArgs(['--no-video', '--no-video-only', '--no-auto', '-h']);
-    assert.equal(parsed.video, false);
-    assert.equal(parsed.videoOnly, false);
-    assert.equal(parsed.auto, false);
-    assert.equal(parsed.help, true);
+  it('enforces CLI validation matrix and rejects invalid combinations & unknown flags', () => {
+    assert.throws(() => parseCliArgs(['--unknown-flag']), /Unknown CLI parameter/);
+    assert.throws(() => parseCliArgs(['positional-arg']), /Unexpected parameter/);
+    assert.throws(() => normalizeRequest(parseCliArgs(['--url', 'https://open.spotify.com/track/2WdHjnrOlz8abkjlSEjMgC', '--spotify'])), /--url cannot be combined/);
+    assert.throws(() => normalizeRequest(parseCliArgs(['--spotify', '--videoId', 'iGd8YFtWvEE'])), /--spotify only allows/);
+    assert.throws(() => normalizeRequest(parseCliArgs(['--apple', '--playlistId', '3oFFKzH5Ce19VzgU3SlEQW'])), /--apple only allows/);
+    assert.throws(() => normalizeRequest(parseCliArgs(['--youtube', '--trackId', '123456'])), /--youtube only allows/);
+    assert.throws(() => normalizeRequest(parseCliArgs(['--youtube', '--videoId', 'iGd8YFtWvEE', '--video', '--videoOnly'])), /mutually exclusive/);
   });
 
-  it('supports --spotify-playlist-id and space-separated values', () => {
-    const parsed = parseCliArgs(['--spotify-playlist-id', '37i9dQZF1DXcBWIGoYBM5M', '--provider', 'spotify', '--output', 'D:\\Music']);
-    assert.equal(parsed.spotifyPlaylistId, '37i9dQZF1DXcBWIGoYBM5M');
-    assert.equal(parsed.provider, 'spotify');
-    assert.equal(parsed.output, 'D:\\Music');
+  it('supports provider + identifier flags and metadata overrides', () => {
+    const req = normalizeRequest(parseCliArgs(['--apple', '--albumId', '6833042675', '--videoOnly', '--artist', 'Artist', '--title', 'Title', '--album', 'Album']));
+    assert.equal(req.provider, 'apple');
+    assert.equal(req.resourceType, 'album');
+    assert.equal(req.resourceId, '6833042675');
+    assert.equal(req.options.videoOnly, true);
+    assert.deepEqual(req.options.overrides, { artist: 'Artist', title: 'Title', album: 'Album' });
   });
 
-  it('supports --spotify-fallback and --no-spotify-fallback flags', () => {
-    assert.equal(parseCliArgs(['--spotify-fallback']).spotifyFallback, true);
-    assert.equal(parseCliArgs(['--no-spotify-fallback']).spotifyFallback, false);
-    assert.equal(parseCliArgs(['--spotifyFallback=true']).spotifyFallback, true);
+  it('falls back to info.json when invoked with no CLI parameters and validates keys', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'yt-cli-test-'));
+    try {
+      const infoPath = path.join(tmpDir, 'info.json');
+      await writeFile(infoPath, JSON.stringify({ spotify: true, albumId: '1twfdonAF1DI9JgJNBzkQH', auto: true }));
+      const resolved = await resolveCliRequest([], infoPath);
+      assert.equal(resolved.help, false);
+      assert.equal(resolved.request.provider, 'spotify');
+      assert.equal(resolved.request.resourceType, 'album');
+      assert.equal(resolved.request.resourceId, '1twfdonAF1DI9JgJNBzkQH');
+      assert.equal(resolved.request.options.auto, true);
+
+      assert.throws(() => normalizeInfoJson({ legacyFlag: true }), /Unknown key/);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 
-describe('playlist & fallback helpers', () => {
-  it('formats detailed Spotify playlist info including source and per-track fields', () => {
-    const lines = formatSpotifyPlaylistDetails({
-      id: '37i9dQZF1DXcBWIGoYBM5M',
-      name: "Today's Top Hits",
-      owner: 'Spotify',
-      canonicalUrl: 'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M',
-      source: 'api',
-      skippedCount: 1,
-      tracks: [
-        {
-          id: '2FO5Lkf564sF2vUzUqgmnU',
-          title: 'Get Lucky',
-          artist: 'Daft Punk',
-          allArtists: ['Daft Punk', 'Pharrell Williams'],
-          album: 'Random Access Memories',
-          releaseYear: 2013,
-          duration: '4:08',
-          isrc: 'USQX91300108',
-        },
-      ],
-    });
-    assert.equal(lines[0], 'Spotify playlist: "Today\'s Top Hits" by Spotify (1 tracks)');
-    assert.match(lines[2], /Source: Spotify Web API \| Ignored non-track\/local entries: 1/);
-    assert.match(lines[3], /#01 Daft Punk, Pharrell Williams - Get Lucky \| Album: Random Access Memories \(2013\) \| 4:08 \| ISRC: USQX91300108 \| ID: 2FO5Lkf564sF2vUzUqgmnU/);
-  });
-
-  it('builds local fallback tags from merged metadata and Spotify partial metadata', () => {
-    const tags = buildLocalFallbackTags(
-      { artist: 'Daft Punk', title: 'Get Lucky', album: 'RAM' },
-      { coverUrl: 'https://i.scdn.co/image/abc', releaseYear: 2013, trackNumber: 8, trackCount: 13, duration: '4:08', durationMs: 248000 },
+describe('cli/prompts formatting', () => {
+  it('formats metadata and YouTube candidate titles with reference delta and unknown duration handling', () => {
+    const metaLine = formatMetadataCandidateTitle(
+      { title: 'Get Lucky', artist: 'Daft Punk', album: 'RAM', releaseYear: 2013, durationMs: 248_000 },
+      { deltaSec: null, isMismatch: false, label: '', referenceLabel: 'source', displayText: 'difference unavailable vs. source' },
+      0,
     );
-    assert.equal(tags.artist, 'Daft Punk');
-    assert.equal(tags.title, 'Get Lucky');
-    assert.equal(tags.album, 'RAM');
-    assert.equal(tags.releaseYear, 2013);
-    assert.equal(tags.trackNumber, 8);
-    assert.equal(tags.coverUrl, 'https://i.scdn.co/image/abc');
+    assert.match(metaLine, /#01: Get Lucky - Daft Punk - RAM - 2013 - 4:08 \(difference unavailable vs\. source\)/);
+
+    const ytLine = formatYoutubeCandidateTitle({ title: 'Get Lucky', channel: 'Daft Punk - Topic', durationSec: 224, isArtTrack: true, displayDelta: '+6.0s vs. iTunes entry' }, 0);
+    assert.equal(ytLine, '#01: [Art Track] Get Lucky - Daft Punk - Topic - 3:44 (+6.0s vs. iTunes entry)');
   });
 });

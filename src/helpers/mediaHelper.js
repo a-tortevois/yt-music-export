@@ -6,34 +6,63 @@ const DURATION_WARN_THRESHOLD_SEC = 2.5;
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 
 /**
- * Format milliseconds as `m:ss`.
- * @param {number} ms
+ * Format milliseconds as `m:ss`, or `?:??` when unknown.
+ * @param {number | null | undefined} ms
  * @returns {string}
  */
 const msToReadableString = (ms) => {
-  const totalSeconds = Math.floor(Math.max(0, ms) / 1000);
+  if (!Number.isFinite(ms) || ms < 0) {
+    return '?:??';
+  }
+  const totalSeconds = Math.floor(ms / 1000);
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   return `${minutes}:${String(seconds).padStart(2, '0')}`;
 };
 
 /**
- * Compute duration delta between local audio and provider track duration.
- * @param {number | null | undefined} audioDurationSec
- * @param {number | undefined} trackDurationMs
- * @returns {{ deltaSec: number | null, isMismatch: boolean, label: string }}
+ * Format seconds as `m:ss`, or `?:??` when unknown.
+ * @param {number | null | undefined} seconds
+ * @returns {string}
  */
-const getDurationDelta = (audioDurationSec, trackDurationMs) => {
-  if (!Number.isFinite(audioDurationSec) || audioDurationSec <= 0 || !Number.isFinite(trackDurationMs) || trackDurationMs <= 0) {
-    return { deltaSec: null, isMismatch: false, label: '' };
+const secToReadableString = (seconds) => {
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return '?:??';
   }
-  const deltaSec = audioDurationSec - trackDurationMs / 1000;
+  return msToReadableString(Math.round(seconds) * 1000);
+};
+
+/**
+ * Compute duration delta between a candidate/actual duration (in seconds) and a reference duration (in ms).
+ * Preserves existing `{ deltaSec, isMismatch, label }` fields and adds `referenceLabel` & `displayText`.
+ * When either duration is unavailable, `displayText` is `"difference unavailable"` (never 0).
+ * @param {number | null | undefined} actualOrCandidateSec
+ * @param {number | null | undefined} referenceDurationMs
+ * @param {string} [referenceLabel]
+ * @returns {{ deltaSec: number | null, isMismatch: boolean, label: string, referenceLabel: string, displayText: string }}
+ */
+const getDurationDelta = (actualOrCandidateSec, referenceDurationMs, referenceLabel = '') => {
+  if (!Number.isFinite(actualOrCandidateSec) || actualOrCandidateSec <= 0 || !Number.isFinite(referenceDurationMs) || referenceDurationMs <= 0) {
+    return {
+      deltaSec: null,
+      isMismatch: false,
+      label: '',
+      referenceLabel,
+      displayText: referenceLabel ? `difference unavailable vs. ${referenceLabel}` : 'difference unavailable',
+    };
+  }
+  const deltaSec = actualOrCandidateSec - referenceDurationMs / 1000;
   const sign = deltaSec >= 0 ? '+' : '';
   const isMismatch = Math.abs(deltaSec) > DURATION_WARN_THRESHOLD_SEC;
+  const label = `Δ ${sign}${deltaSec.toFixed(1)}s${isMismatch ? ' [!]' : ''}`;
+  const refSuffix = referenceLabel ? ` vs. ${referenceLabel}` : '';
+  const displayText = `${sign}${deltaSec.toFixed(1)}s${refSuffix}${isMismatch ? ' [!]' : ''}`;
   return {
     deltaSec,
     isMismatch,
-    label: `Δ ${sign}${deltaSec.toFixed(1)}s${isMismatch ? ' [!]' : ''}`,
+    label,
+    referenceLabel,
+    displayText,
   };
 };
 
@@ -115,4 +144,5 @@ module.exports = {
   fetchBufferHttps,
   getDurationDelta,
   msToReadableString,
+  secToReadableString,
 };

@@ -2,8 +2,8 @@ const assert = require('node:assert/strict');
 const { describe, it } = require('node:test');
 
 const { buildMetadataArgs } = require('../src/helpers/ffmpegHelper');
-const { sanitizeFileName } = require('../src/helpers/fsHelper');
-const { getDurationDelta, msToReadableString } = require('../src/helpers/mediaHelper');
+const { resolveUniqueFilePath, sanitizeFileName } = require('../src/helpers/fsHelper');
+const { getDurationDelta, msToReadableString, secToReadableString } = require('../src/helpers/mediaHelper');
 
 describe('fsHelper.sanitizeFileName', () => {
   it('strips invalid Windows filename characters and control chars', () => {
@@ -16,24 +16,37 @@ describe('fsHelper.sanitizeFileName', () => {
     assert.equal(sanitizeFileName('...'), '');
     assert.equal(sanitizeFileName(''), '');
   });
+
+  it('resolves Windows filename collisions non-destructively via auto-increment', async () => {
+    const existing = new Set(['C:\\Music\\Track.m4a', 'C:\\Music\\Track (1).m4a']);
+    const resolved = await resolveUniqueFilePath('C:\\Music', 'Track', '.m4a', async (p) => existing.has(p));
+    assert.match(resolved, /Track \(2\)\.m4a$/);
+  });
 });
 
 describe('mediaHelper', () => {
-  it('formats milliseconds to m:ss', () => {
+  it('formats milliseconds and seconds to m:ss or ?:?? when unknown', () => {
     assert.equal(msToReadableString(0), '0:00');
     assert.equal(msToReadableString(245_000), '4:05');
+    assert.equal(msToReadableString(undefined), '?:??');
+    assert.equal(secToReadableString(224), '3:44');
+    assert.equal(secToReadableString(null), '?:??');
   });
 
-  it('computes duration delta and flags mismatches > 2.5s', () => {
-    const ok = getDurationDelta(240.3, 240_000);
+  it('computes duration delta with reference label and flags mismatches > 2.5s', () => {
+    const ok = getDurationDelta(240.3, 240_000, 'iTunes entry');
     assert.equal(ok.isMismatch, false);
     assert.equal(ok.label, 'Δ +0.3s');
+    assert.equal(ok.displayText, '+0.3s vs. iTunes entry');
 
-    const mismatch = getDurationDelta(235.0, 240_000);
+    const mismatch = getDurationDelta(235.0, 240_000, 'iTunes entry');
     assert.equal(mismatch.isMismatch, true);
     assert.equal(mismatch.label, 'Δ -5.0s [!]');
+    assert.equal(mismatch.displayText, '-5.0s vs. iTunes entry [!]');
 
-    assert.deepEqual(getDurationDelta(null, 240_000), { deltaSec: null, isMismatch: false, label: '' });
+    const unknown = getDurationDelta(null, 240_000, 'iTunes entry');
+    assert.equal(unknown.deltaSec, null);
+    assert.equal(unknown.displayText, 'difference unavailable vs. iTunes entry');
   });
 });
 

@@ -5,15 +5,58 @@ const { itunesService } = require('../src/services/itunesService');
 const { spotifyService } = require('../src/services/spotifyService');
 const { ytdlService } = require('../src/services/youtubeDownloadService');
 
-describe('itunesService.parseItunesUrl', () => {
-  it('extracts track ID and country from Apple Music song/album URLs and raw IDs', () => {
-    assert.deepEqual(itunesService.parseItunesUrl('https://music.apple.com/fr/album/get-lucky/617154241?i=617154366'), { id: '617154366', country: 'FR' });
-    assert.deepEqual(itunesService.parseItunesUrl('https://itunes.apple.com/us/album/id617154241'), { id: '617154241', country: 'US' });
-    assert.deepEqual(itunesService.parseItunesUrl('id617154366'), { id: '617154366', country: 'FR' });
+describe('itunesService URL parser and item mapping', () => {
+  it('extracts track/album ID, resourceType, and storefront from Apple Music & iTunes URLs', () => {
+    assert.deepEqual(itunesService.parseItunesUrl('https://music.apple.com/fr/album/get-lucky/617154241?i=617154366'), {
+      id: '617154366',
+      country: 'FR',
+      resourceType: 'track',
+      albumId: '617154241',
+    });
+    assert.deepEqual(itunesService.parseItunesUrl('https://music.apple.com/fr/song/set-me-free-hangin-on/6833042676'), {
+      id: '6833042676',
+      country: 'FR',
+      resourceType: 'track',
+    });
+    assert.deepEqual(itunesService.parseItunesUrl('https://music.apple.com/fr/album/set-me-free-hangin-on-single/6833042675'), {
+      id: '6833042675',
+      country: 'FR',
+      resourceType: 'album',
+    });
+    assert.deepEqual(itunesService.parseItunesUrl('https://itunes.apple.com/us/album/id617154241'), {
+      id: '617154241',
+      country: 'US',
+      resourceType: 'album',
+    });
+    assert.deepEqual(itunesService.parseItunesUrl('id617154366'), {
+      id: '617154366',
+      country: 'FR',
+      resourceType: 'unknown',
+    });
   });
 
   it('rejects unsupported hostnames', () => {
     assert.throws(() => itunesService.parseItunesUrl('https://example.com/fr/album/123'), /Unsupported Apple Music \/ iTunes hostname/);
+  });
+
+  it('maps raw iTunes item to TrackMetadata without inventing missing track/disc numbers', () => {
+    const mapped = itunesService.cleanItunesItem({
+      trackId: 1850810463,
+      trackName: 'Intro',
+      artistName: 'The xx',
+      collectionName: 'xx',
+      releaseDate: '2009-08-14T12:00:00Z',
+      trackTimeMillis: 127920,
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg',
+      country: 'FRA',
+    });
+    assert.equal(mapped.title, 'Intro');
+    assert.equal(mapped.trackNumber, undefined);
+    assert.equal(mapped.discNumber, undefined);
+    assert.equal(mapped.durationMs, 127920);
+    assert.equal(mapped.source, 'itunes');
+    assert.equal(mapped.sourceId, '1850810463');
+    assert.equal(mapped.coverUrl, 'https://is1-ssl.mzstatic.com/image/thumb/1000x1000bb.jpg');
   });
 });
 
@@ -29,6 +72,19 @@ describe('spotifyService URL and URI parsers', () => {
     });
   });
 
+  it('parses album URLs, URIs, and IDs', () => {
+    assert.deepEqual(spotifyService.parseSpotifyAlbumUrl('https://open.spotify.com/album/1twfdonAF1DI9JgJNBzkQH?si=xyz'), {
+      albumId: '1twfdonAF1DI9JgJNBzkQH',
+      canonicalUrl: 'https://open.spotify.com/album/1twfdonAF1DI9JgJNBzkQH',
+    });
+    assert.deepEqual(spotifyService.parseSpotifyAlbumUrl('spotify:album:1twfdonAF1DI9JgJNBzkQH'), {
+      albumId: '1twfdonAF1DI9JgJNBzkQH',
+      canonicalUrl: 'https://open.spotify.com/album/1twfdonAF1DI9JgJNBzkQH',
+    });
+    assert.equal(spotifyService.isSpotifyAlbumInput('https://open.spotify.com/album/1twfdonAF1DI9JgJNBzkQH'), true);
+    assert.equal(spotifyService.isSpotifyTrackInput('https://open.spotify.com/album/1twfdonAF1DI9JgJNBzkQH'), false);
+  });
+
   it('parses playlist URLs, URIs, and IDs', () => {
     assert.deepEqual(spotifyService.parseSpotifyPlaylistUrl('https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=xyz'), {
       playlistId: '37i9dQZF1DXcBWIGoYBM5M',
@@ -36,6 +92,21 @@ describe('spotifyService URL and URI parsers', () => {
     });
     assert.equal(spotifyService.isSpotifyPlaylistInput('spotify:playlist:37i9dQZF1DXcBWIGoYBM5M'), true);
     assert.equal(spotifyService.isSpotifyTrackInput('spotify:playlist:37i9dQZF1DXcBWIGoYBM5M'), false);
+  });
+
+  it('preserves ISRC and allArtists on formatTrackResponse without inventing missing fields', () => {
+    const formatted = spotifyService.formatTrackResponse({
+      id: '2fT8tRML4PUZa1cZZ5bPZz',
+      name: 'Nel Blu Dipinto Di Blu (Volare)',
+      duration_ms: 167750,
+      artists: [{ name: 'DOLCE VITA' }],
+      external_ids: { isrc: 'IT2GN2100052' },
+    });
+    assert.equal(formatted.isrc, 'IT2GN2100052');
+    assert.deepEqual(formatted.allArtists, ['DOLCE VITA']);
+    assert.equal(formatted.trackNumber, undefined);
+    assert.equal(formatted.discNumber, undefined);
+    assert.equal(formatted.source, 'spotify');
   });
 });
 
